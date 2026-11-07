@@ -68,6 +68,7 @@ const (
 	healthCheckTimeout              = 5 * time.Second
 	minPanelArchiveBytes            = int64(10 * 1024)
 	minAgentBinaryBytes             = int64(1024)
+	restorePayloadMaxBytes          = int64(32 * 1024 * 1024)
 
 	// defaultPTYStepTimeout is the maximum wall-clock time a single install
 	// step may spend in its PTY command before the context is cancelled.
@@ -335,7 +336,6 @@ func (r *Runner) run(ctx context.Context, request SetupRequest) {
 		}
 		stepCancel()
 		if err := ctx.Err(); err != nil {
-			r.audit.Log(InstallAuditEvent{Event: "step_canceled", Step: step.Name, Index: index + 1, Total: len(steps), Outcome: "canceled", Reason: err.Error(), DurationMs: time.Since(started).Milliseconds()})
 			r.audit.Log(InstallAuditEvent{Event: "step_canceled", Step: step.Name, Index: index + 1, Total: len(steps), Outcome: "canceled", Reason: err.Error(), DurationMs: time.Since(started).Milliseconds()})
 			r.emitStatus(StatusMessage{Type: "error", Text: fmt.Sprintf("%s: %v", step.Name, err)})
 			r.writeLine(fmt.Sprintf("\x1b[31m[FAILED]\x1b[0m orchestration canceled: %v\r\n", err))
@@ -2265,9 +2265,18 @@ func resolveRestorePayload(req SetupRequest) (string, error) {
 	case "inline":
 		return decodeInlinePayload(req.Restore.BackupPayload)
 	case "file":
-		payload, err := os.ReadFile(strings.TrimSpace(req.Restore.BackupFile))
+		restoreFile, err := os.Open(strings.TrimSpace(req.Restore.BackupFile))
 		if err != nil {
 			return "", fmt.Errorf("restore_backup_file_read_failed:%w", err)
+		}
+		defer restoreFile.Close()
+
+		payload, err := io.ReadAll(io.LimitReader(restoreFile, restorePayloadMaxBytes+1))
+		if err != nil {
+			return "", fmt.Errorf("restore_backup_file_read_failed:%w", err)
+		}
+		if int64(len(payload)) > restorePayloadMaxBytes {
+			return "", fmt.Errorf("restore_backup_file_payload_too_large")
 		}
 		return strings.TrimSpace(string(payload)), nil
 	case "url":
@@ -2280,9 +2289,12 @@ func resolveRestorePayload(req SetupRequest) (string, error) {
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			return "", fmt.Errorf("restore_backup_url_invalid_status:%d", response.StatusCode)
 		}
-		payload, err := io.ReadAll(response.Body)
+		payload, err := io.ReadAll(io.LimitReader(response.Body, restorePayloadMaxBytes+1))
 		if err != nil {
 			return "", fmt.Errorf("restore_backup_url_read_failed:%w", err)
+		}
+		if int64(len(payload)) > restorePayloadMaxBytes {
+			return "", fmt.Errorf("restore_backup_url_payload_too_large")
 		}
 		return strings.TrimSpace(string(payload)), nil
 	default:

@@ -6,6 +6,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- При отмене install step audit trail теперь записывает ровно одно событие `step_canceled`, без дублирования lifecycle telemetry.
+
 ## [0.1.0] — 2026-07-18
 
 ### Added
