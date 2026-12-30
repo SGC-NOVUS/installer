@@ -2,11 +2,16 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	_ "embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -38,32 +43,41 @@ const (
 	defaultAgentAMD64URL            = "https://github.com/SGC-NOVUS/agent/releases/latest/download/novus-agent-linux-amd64"
 	defaultAgentARM64URL            = "https://github.com/SGC-NOVUS/agent/releases/latest/download/novus-agent-linux-arm64"
 	agentBinaryURLEnv               = "NOVUS_INSTALLER_AGENT_BINARY_URL"
-	defaultPanelReleaseURL          = "https://github.com/SGC-NOVUS/panel/releases/latest/download/panel.zip"
+	defaultPanelAMD64URL            = "https://github.com/SGC-NOVUS/panel/releases/latest/download/novus-panel-go-linux-amd64.tar.gz"
+	defaultPanelARM64URL            = "https://github.com/SGC-NOVUS/panel/releases/latest/download/novus-panel-go-linux-arm64.tar.gz"
+	defaultPanelReleaseURL          = defaultPanelAMD64URL
 	panelReleaseURLEnv              = "NOVUS_INSTALLER_PANEL_RELEASE_URL"
 	panelGithubPATEnv               = "NOVUS_INSTALLER_GITHUB_PAT"
 	installerModuleRegistryURLEnv   = "NOVUS_INSTALLER_MODULE_REGISTRY_URL"
 	installerModuleBootstrapPoolEnv = "NOVUS_INSTALLER_MODULE_BOOTSTRAP_POOL"
 	defaultModuleRegistryURL        = "https://raw.githubusercontent.com/SGC-NOVUS/modules/main/registry/index.json"
 	defaultModuleBootstrapPool      = "overview,users,profile,security,settings,monitoring,files,services,websites,databases,scheduler,terminal,backups"
-	panelInstallRoot                = "/www/panel"
-	panelPublicRoot                 = "/www/panel/public"
-	panelEnvPath                    = "/www/panel/.env"
+	panelInstallRoot                = "/var/lib/novus-panel"
+	goDeployRoot                    = "/opt/novus-deploy"
+	panelPublicRoot                 = "/var/lib/novus-panel/public"
+	panelEnvPath                    = "/etc/novus/secrets/novus-panel.env"
 	panelSecretsDir                 = "/etc/novus/secrets"
-	panelSecretsEnvPath             = "/etc/novus/secrets/panel-novus.env"
+	panelSecretsEnvPath             = "/etc/novus/secrets/novus-panel.env"
+	idSecretsEnvPath                = "/etc/novus/secrets/novus-id.env"
+	masterSealedPath                = "/etc/novus/secrets/master.sealed"
+	panelNodeKEKPath                = "/etc/novus/panel-go/node.kek"
+	idSignerKeyPath                 = "/etc/novus/id-go/active.pem"
+	panelHTTPAddr                   = "127.0.0.1:18087"
+	idHTTPAddr                      = "127.0.0.1:18086"
 	moduleRegistryPublicKeysPath    = "/etc/novus/secrets/module_registry_public_keys.json"
 	moduleRegistrySignatureKeyID    = "sgc-novus-modules"
-	masterKeyFilePath               = "/etc/novus/secrets/master.key"
-	pendingMasterKeyPath            = "/etc/novus/secrets/master.key.next"
+	masterKeyFilePath               = "/etc/novus/secrets/master.sealed"
+	pendingMasterKeyPath            = "/etc/novus/secrets/master.sealed.next"
 	cloudflareSharedSecret          = "/etc/novus/secrets/cloudflare_kms_shared_secret"
 	nginxSitePath                   = "/etc/nginx/sites-available/novus-installer.conf"
 	nginxSiteEnabledPath            = "/etc/nginx/sites-enabled/novus-installer.conf"
 	manifestDir                     = "/etc/novus"
 	sslAssetDir                     = "/etc/novus/ssl"
 	manifestPath                    = "/etc/novus/manifest.json"
-	panelArchivePath                = "/tmp/panel.zip"
+	panelArchivePath                = "/tmp/novus-panel-go.tar.gz"
 	agentDownloadPath               = "/tmp/novus-agent"
 	cloudflareCredsPath             = "/root/.secrets/certbot/cloudflare.ini"
-	localHealthCheckURL             = "http://127.0.0.1/"
+	localHealthCheckURL             = "http://127.0.0.1:18087/api/health"
 	defaultDryRunDelay              = time.Second
 	healthCheckTimeout              = 5 * time.Second
 	minPanelArchiveBytes            = int64(10 * 1024)
@@ -72,14 +86,7 @@ const (
 
 	// defaultPTYStepTimeout is the maximum wall-clock time a single install
 	// step may spend in its PTY command before the context is cancelled.
-	// Long-running steps (package install, panel download) should use this
-	// generous default; individual steps can tighten it if needed.
 	defaultPTYStepTimeout = 15 * time.Minute
-
-	// defaultPHPVersion is the single source of truth for the PHP major.minor
-	// version installed by the orchestrator. Change this one constant to
-	// upgrade PHP across all commands, package lists, and purge steps.
-	defaultPHPVersion = "8.5"
 )
 
 //go:embed assets/module_registry_public_key.txt
@@ -427,43 +434,50 @@ func (r *Runner) softCleanup(ctx context.Context, req SetupRequest) error {
 		return nil
 	}
 
-	// Stop services first.
-	for _, svc := range []string{"novus-agent", phpPkg("fpm"), "php-fpm", "nginx"} {
+	// Stop Go services first.
+	for _, svc := range []string{"novus-panel", "novus-id", "novus-agent", "nginx"} {
 		_ = r.runPTYCommand(ctx, "systemctl stop "+svc+" 2>/dev/null || true")
 	}
 
-	// Wipe paths.
+	// Wipe NOVUS-OS artifacts only.
 	for _, path := range []string{
-		panelInstallRoot, // /var/www/novus
-		panelSecretsDir,  // /etc/novus/secrets
-		manifestDir,      // /etc/novus
-		sslAssetDir,      // /etc/novus/ssl
-		nginxSitePath,    // nginx site config
+		panelInstallRoot,
+		goDeployRoot,
+		panelSecretsDir,
+		manifestDir,
+		sslAssetDir,
+		nginxSitePath,
 		nginxSiteEnabledPath,
-		panelArchivePath,  // /tmp/panel.zip
-		agentDownloadPath, // /tmp/novus-agent
+		panelArchivePath,
+		agentDownloadPath,
 	} {
 		if err := os.RemoveAll(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("softCleanup: remove %s: %v", path, err)
 		}
 	}
 
-	// Drop databases (if MariaDB is still running).
+	// Drop NOVUS PostgreSQL databases & roles (if PostgreSQL is running).
 	dropSQL := fmt.Sprintf(
-		"DROP DATABASE IF EXISTS %s; DROP DATABASE IF EXISTS %s; DROP DATABASE IF EXISTS %s; DROP USER IF EXISTS '%s'@'localhost'; DROP USER IF EXISTS '%s'@'localhost'; DROP USER IF EXISTS '%s'@'127.0.0.1'; DROP USER IF EXISTS '%s'@'127.0.0.1';",
+		"DROP DATABASE IF EXISTS %s; DROP DATABASE IF EXISTS %s; DROP DATABASE IF EXISTS %s; DROP ROLE IF EXISTS %s; DROP ROLE IF EXISTS %s;",
 		defaultOSDBName, defaultIDDBName, defaultSDDBName,
-		defaultSystemDBUser, defaultIdentityDBUser, defaultSystemDBUser, defaultIdentityDBUser,
+		defaultSystemDBUser, defaultIdentityDBUser,
 	)
-	_ = r.runPTYCommand(ctx, "(mariadb -u root -p"+shellQuote(req.DBRootPassword)+" -e "+shellQuote(dropSQL)+" 2>/dev/null || mysql -u root -p"+shellQuote(req.DBRootPassword)+" -e "+shellQuote(dropSQL)+" 2>/dev/null || true)")
+	_ = r.runPTYCommand(ctx, "sudo -u postgres psql -c "+shellQuote(dropSQL)+" 2>/dev/null || true")
 
-	// Remove binary and systemd units.
-	_ = os.Remove("/usr/local/bin/novus-agent")
-	_ = os.Remove("/usr/local/bin/novus-installer")
-	_ = os.Remove("/usr/local/bin/sgc-agent")
-	_ = os.Remove("/etc/systemd/system/novus-agent.service")
-	_ = os.Remove("/etc/systemd/system/sgc-agent.service")
-	_ = os.RemoveAll("/etc/systemd/system/" + phpPkg("fpm") + ".service.d")
-	_ = r.runPTYCommand(ctx, "systemctl reset-failed "+phpPkg("fpm")+" 2>/dev/null || true")
+	// Remove Go binaries and systemd units.
+	for _, p := range []string{
+		"/usr/local/bin/novus-panel",
+		"/usr/local/bin/novus-id",
+		"/usr/local/bin/novus-agent",
+		"/usr/local/bin/novus-installer",
+		"/usr/local/bin/sgc-agent",
+		"/etc/systemd/system/novus-panel.service",
+		"/etc/systemd/system/novus-id.service",
+		"/etc/systemd/system/novus-agent.service",
+		"/etc/systemd/system/sgc-agent.service",
+	} {
+		_ = os.Remove(p)
+	}
 	_ = r.runPTYCommand(ctx, "systemctl daemon-reload 2>/dev/null || true")
 
 	return nil
@@ -477,7 +491,7 @@ func (r *Runner) hardCleanup(ctx context.Context, _ SetupRequest) error {
 		return nil
 	}
 
-	_ = r.runPTYCommand(ctx, "DEBIAN_FRONTEND=noninteractive apt-get purge -y nginx mariadb-server "+phpPkg("fpm")+" "+phpPkg("cli")+" "+phpPkg("mysql")+" "+phpPkg("mbstring")+" "+phpPkg("xml")+" "+phpPkg("curl")+" "+phpPkg("zip")+" "+phpPkg("bcmath")+" "+phpPkg("intl")+" "+phpPkg("gd")+" "+phpPkg("redis")+" "+phpPkg("grpc")+" redis-server supervisor fail2ban certbot python3-certbot-nginx python3-certbot-dns-cloudflare 2>/dev/null || true")
+	_ = r.runPTYCommand(ctx, "DEBIAN_FRONTEND=noninteractive apt-get purge -y nginx postgresql postgresql-client fail2ban certbot python3-certbot-nginx python3-certbot-dns-cloudflare 2>/dev/null || true")
 	_ = r.runPTYCommand(ctx, "DEBIAN_FRONTEND=noninteractive apt-get autoremove -y 2>/dev/null || true")
 
 	return nil
@@ -842,25 +856,25 @@ func (r *Runner) buildInstallSteps(request SetupRequest, domain string, platform
 			},
 		},
 		{
-			Name: "Репозитории PHP 8.5 и MariaDB",
+			Name: "Репозитории PostgreSQL (PGDG)",
 			Run: func(ctx context.Context, _ SetupRequest, runner *Runner) error {
 				return runner.runPTYCommand(ctx, repositoriesCommand(platform))
 			},
 		},
 		{
-			Name: "Установка стека Nginx, MariaDB и PHP 8.5",
+			Name: "Установка стека Nginx и PostgreSQL",
 			Run: func(ctx context.Context, _ SetupRequest, runner *Runner) error {
 				return runner.runPTYCommand(ctx, stackInstallCommand())
 			},
 		},
 		{
-			Name: "Настройка MariaDB",
+			Name: "Настройка PostgreSQL (роли и БД)",
 			Run: func(ctx context.Context, req SetupRequest, runner *Runner) error {
-				return runner.runPTYCommand(ctx, mariaDBConfigurationCommand(req))
+				return runner.runPTYCommand(ctx, postgresConfigurationCommand(req))
 			},
 		},
 		{
-			Name: "Установка и настройка сервисов (Redis, Supervisor, Fail2Ban, UFW)",
+			Name: "Установка и настройка сервисов (PostgreSQL, Nginx, Fail2Ban, UFW)",
 			Run: func(ctx context.Context, _ SetupRequest, runner *Runner) error {
 				return runner.runPTYCommand(ctx, servicesSetupCommand())
 			},
@@ -907,111 +921,27 @@ func (r *Runner) buildInstallSteps(request SetupRequest, domain string, platform
 			},
 		},
 		{
-			Name: "Настройка Cron-заданий панели",
+			Name: "Миграции PostgreSQL",
 			Run: func(ctx context.Context, _ SetupRequest, runner *Runner) error {
-				return runner.runPTYCommand(ctx, cronSetupCommand())
+				return runner.runPTYCommand(ctx, postgresMigrationsCommand())
 			},
 		},
 		{
-			Name: "Генерация секретов и .env",
+			Name: "Генерация секретов, master.sealed и env",
 			Run: func(ctx context.Context, req SetupRequest, runner *Runner) error {
 				return runner.generatePanelEnvironment(ctx, req, domain)
 			},
 		},
 		{
-			Name: "Инициализация БД (Bridge Layer)",
+			Name: "Настройка и запуск systemd (novus-id, novus-panel)",
 			Run: func(ctx context.Context, _ SetupRequest, runner *Runner) error {
-				return runner.runPTYCommand(ctx, panelBridgeCommand())
+				return runner.runPTYCommand(ctx, systemdSetupCommand())
 			},
 		},
 		{
-			Name: "Инициализация схемы БД (System Bootstrap)",
+			Name: "Проверка здоровья панели (/api/health)",
 			Run: func(ctx context.Context, _ SetupRequest, runner *Runner) error {
-				// The panel initializes its schema on the first web request.
-				// We must trigger this BEFORE applying any panel settings.
 				return runner.runSystemHealthCheck(ctx, domain)
-			},
-		},
-		{
-			Name: "Настройка администратора (Identity Bootstrap)",
-			Run: func(ctx context.Context, req SetupRequest, runner *Runner) error {
-				// Security: write credentials to a tmpfile (not shell arguments)
-				// to prevent credential exposure via /proc or process listings.
-				script := `<?php
-declare(strict_types=1);
-chdir('/www/panel');
-require '/www/panel/bootstrap/app.php';
-try {
-    $creds = json_decode(file_get_contents('/tmp/novus_admin_creds.json'), true);
-    if (!$creds || empty($creds['email']) || empty($creds['password'])) {
-        throw new \Exception('Missing credentials');
-    }
-    $email = $creds['email'];
-    $password = $creds['password'];
-    
-    $container = app();
-    $users = $container->resolve(\App\Services\Identity\UsersService::class);
-    
-    // Attempt to create
-    $res = $users->create($email, 'Administrator', 'system_admin');
-    
-    // Get user ID
-    $db = $container->resolve(\App\Services\Database\ConnectionManager::class);
-    $conn = $db->connection('id');
-    $stmt = $conn->prepare('SELECT nid_id FROM users WHERE email = ? LIMIT 1');
-    $stmt->bind_param('s', $email);
-    $stmt->execute();
-    $row = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    
-    if (!$row) {
-        $blindIndex = $container->resolve(\App\Services\Security\BlindIndexService::class);
-        $bindex = $blindIndex->index('email', strtolower(trim($email)), 'users');
-        $stmt = $conn->prepare('SELECT nid_id FROM users WHERE email_bindex = ? LIMIT 1');
-        $stmt->bind_param('s', $bindex);
-        $stmt->execute();
-        $row = $stmt->get_result()->fetch_assoc();
-        $stmt->close();
-    }
-    
-    if (!$row) throw new \Exception('User not found');
-    $id = $row['nid_id'];
-    
-    // Set password
-    $res = $users->setPassword($id, $password);
-    if (!$res['ok']) throw new \Exception('Failed to set password: ' . ($res['error'] ?? 'unknown'));
-    
-    // Set active
-    $stmt = $conn->prepare("UPDATE users SET status = 'active' WHERE nid_id = ?");
-    $stmt->bind_param('s', $id);
-    $stmt->execute();
-    $stmt->close();
-    
-    echo "OK\n";
-} catch (\Throwable $e) {
-    echo "ERROR: " . $e->getMessage() . "\n";
-    exit(1);
-} finally {
-    @unlink('/tmp/novus_admin_creds.json');
-}
-`
-				credsJSON, err := json.Marshal(map[string]string{
-					"email":    req.AdminEmail,
-					"password": req.AdminPassword,
-				})
-				if err != nil {
-					return fmt.Errorf("admin_creds_json_encode:%w", err)
-				}
-
-				return runner.runPTYCommand(ctx,
-					fmt.Sprintf(
-						"cat << 'NOVUSEOF' > /tmp/novus_admin_setup.php\n%s\nNOVUSEOF\n"+
-							"printf %%s %s > /tmp/novus_admin_creds.json && "+
-							"sudo -u www-data php /tmp/novus_admin_setup.php && "+
-							"rm -f /tmp/novus_admin_setup.php",
-						script,
-						shellQuote(string(credsJSON)),
-					))
 			},
 		},
 	}
@@ -1024,31 +954,41 @@ try {
 			if req.SSLMode == "none" {
 				scheme = "http://"
 			}
-			fullUrl := scheme + domain
-			script := renderLocalAgentBootstrapScript(fullUrl)
-			err := runner.runPTYCommand(ctx, "cat << 'EOF' > /tmp/agent_setup.php\n"+script+"\nEOF\nsudo -u www-data php /tmp/agent_setup.php && mv /tmp/novus-agent.env /etc/novus/novus-agent.env && chmod 0600 /etc/novus/novus-agent.env && rm -f /tmp/agent_setup.php")
-			if err != nil {
+			fullURL := scheme + domain
+			if err := runner.runLocalAction(ctx, "write novus-agent.env and systemd unit", func() error {
+				envBody := renderGoAgentEnvironment(fullURL)
+				if err := ensureOwnedDirectory(manifestDir, 0o755, 0, 0); err != nil {
+					return err
+				}
+				return writeOwnedFile("/etc/novus/novus-agent.env", []byte(envBody), 0o600, 0, 0)
+			}); err != nil {
 				return err
 			}
 
-			// Create service and start
-			serviceScript := `[Unit]
-Description=NOVUS Agent
-After=network-online.target
-Wants=network-online.target
+			serviceScript := renderGoAgentSystemdUnit()
+			applyProfileCommand := strings.Replace(
+				renderAgentResourceProfileApplyCommand(),
+				"__DROPIN_STANDARD__",
+				renderAgentResourceProfileDropIn("standard"),
+				1,
+			)
+			applyProfileCommand = strings.Replace(
+				applyProfileCommand,
+				"__DROPIN_TINY__",
+				renderAgentResourceProfileDropIn("tiny"),
+				1,
+			)
+			applyProfileCommand = strings.Replace(
+				applyProfileCommand,
+				"__DROPIN_PERFORMANCE__",
+				renderAgentResourceProfileDropIn("performance"),
+				1,
+			)
 
-[Service]
-Type=simple
-EnvironmentFile=-/etc/novus/novus-agent.env
-ExecStart=/usr/local/bin/novus-agent daemon
-Restart=always
-RestartSec=3
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-`
-			return runner.runPTYCommand(ctx, "cat << 'EOF' > /etc/systemd/system/novus-agent.service\n"+serviceScript+"\nEOF\nsystemctl daemon-reload && systemctl enable --now novus-agent")
+			return runner.runPTYCommand(
+				ctx,
+				"cat << 'EOF' > /etc/systemd/system/novus-agent.service\n"+serviceScript+"\nEOF\n"+applyProfileCommand+"\nsystemctl daemon-reload && systemctl enable --now novus-agent",
+			)
 		},
 	})
 
@@ -1273,7 +1213,6 @@ func buildFinishURL(domain string, sslMode string) string {
 }
 
 func panelDeploymentCommand(panelReleaseURL string, githubPAT string) string {
-	// If downloading from api.github.com (private repo), test PAT validity first.
 	pat := strings.TrimSpace(githubPAT)
 	if pat == "" {
 		pat = strings.TrimSpace(os.Getenv(panelGithubPATEnv))
@@ -1287,85 +1226,34 @@ func panelDeploymentCommand(panelReleaseURL string, githubPAT string) string {
 	}
 
 	return strings.Join([]string{
-		"mkdir -p " + shellQuote(panelInstallRoot),
-		"mkdir -p /www/sites",
-		"mkdir -p /var/lib/novus/volumes/games /var/lib/novus/volumes/service /var/lib/novus/volumes/web",
-		"ln -sfn /var/lib/novus/volumes/web /www/containers",
+		"install -d -m 0755 " + shellQuote(goDeployRoot),
+		"install -d -m 0700 -o novus -g novus " + shellQuote(panelInstallRoot),
+		"install -d -m 0755 /www/sites /var/lib/novus/volumes/games /var/lib/novus/volumes/service /var/lib/novus/volumes/web",
 		curlCmd,
 		"[ -s " + shellQuote(panelArchivePath) + " ]",
 		"test \"$(stat -c%s " + shellQuote(panelArchivePath) + ")\" -ge " + strconv.FormatInt(minPanelArchiveBytes, 10),
-		"unzip -tq " + shellQuote(panelArchivePath),
-		// GitHub zipball extracts into a subdirectory (repo-branch/). Move contents up.
-		"unzip -oq " + shellQuote(panelArchivePath) + " -d /tmp/novus_panel_extract",
-		"EXTRACT_DIR=$(ls -d /tmp/novus_panel_extract/*/ 2>/dev/null | head -1)",
-		"[ -n \"$EXTRACT_DIR\" ] && (cd \"$EXTRACT_DIR\" && cp -a . " + shellQuote(panelInstallRoot) + "/) || unzip -oq " + shellQuote(panelArchivePath) + " -d " + shellQuote(panelInstallRoot),
-		"rm -rf /tmp/novus_panel_extract",
-		"chown -R www-data:www-data " + shellQuote(panelInstallRoot),
-		"find " + shellQuote(panelInstallRoot) + " -type d -exec chmod 755 {} +",
-		"find " + shellQuote(panelInstallRoot) + " -type f -exec chmod 644 {} +",
-		"chmod -R 775 " + shellQuote(panelInstallRoot+"/storage") + " " + shellQuote(panelInstallRoot+"/bootstrap/cache") + " 2>/dev/null || true",
+		"tar -tzf " + shellQuote(panelArchivePath) + " >/dev/null",
+		"rm -rf /tmp/novus_panel_extract && mkdir -p /tmp/novus_panel_extract",
+		"tar -C /tmp/novus_panel_extract -xzf " + shellQuote(panelArchivePath),
+		"install -m 0755 /tmp/novus_panel_extract/bin/novus-panel /usr/local/bin/novus-panel",
+		"install -m 0755 /tmp/novus_panel_extract/bin/novus-id /usr/local/bin/novus-id",
+		"cp -a /tmp/novus_panel_extract/deploy /tmp/novus_panel_extract/database " + shellQuote(goDeployRoot) + "/",
+		"rm -rf /tmp/novus_panel_extract " + shellQuote(panelArchivePath),
 	}, " && ")
 }
 
 func panelBridgeCommand() string {
-	return strings.Join([]string{
-		"cd " + shellQuote(panelInstallRoot),
-		// Detect correct PHP binary (prefer our installed version, fallback to php).
-		"PHP_BIN=$(command -v " + phpBin() + " || command -v php || echo php)",
-		// Ensure composer is available.
-		"if ! command -v composer >/dev/null 2>&1; then " +
-			"echo '[installer] Installing composer...'; " +
-			"($PHP_BIN -r \"copy('https://getcomposer.org/installer', 'composer-setup.php');\" 2>/dev/null || " +
-			"curl -fsSL https://getcomposer.org/installer -o composer-setup.php 2>/dev/null || " +
-			"wget -q https://getcomposer.org/installer -O composer-setup.php 2>/dev/null); " +
-			"$PHP_BIN composer-setup.php --install-dir=/usr/local/bin --filename=composer 2>/dev/null; " +
-			"$PHP_BIN -r \"@unlink('composer-setup.php');\"; " +
-			"fi",
-		"echo '[installer] Running composer install...'",
-		"sudo -u www-data /usr/local/bin/composer install --no-dev --prefer-dist --no-interaction --no-scripts --optimize-autoloader",
-		// The panel uses a custom artisan runner (not standard Laravel).
-		// Standard commands like "migrate" are intentionally absent — the panel
-		// initialises its own schema on first web request. We only run commands
-		// that the panel actually exposes, and treat failures as non-fatal
-		// (the web UI handles final setup).
-		"echo '[installer] Running panel post-install...'",
-		"if sudo -u www-data $PHP_BIN artisan novus:migrate-nodes --help >/dev/null 2>&1; then " +
-			"sudo -u www-data $PHP_BIN artisan novus:migrate-nodes --force --apply || " +
-			"echo '[installer] WARNING: novus:migrate-nodes returned non-zero (non-critical).'; " +
-			"else " +
-			"echo '[installer] novus:migrate-nodes not available, skipping.'; " +
-			"fi",
-	}, " && ")
+	return postgresMigrationsCommand()
 }
 
 func panelSetupStripCommand() string {
 	return strings.Join([]string{
-		"cd " + shellQuote(panelInstallRoot),
-		"rm -f .env",
-		"rm -f resources/views/setup.php",
-		"rm -f resources/js/setup.js",
-		"rm -rf resources/js/setup",
-		"if [ -f routes/api.php ]; then sed -i '/use App\\\\Controllers\\\\Api\\\\SetupController;/d;/\\/api\\/setup\\//d' routes/api.php; fi",
-		"rm -f app/Controllers/Api/SetupController.php",
-		"if [ -d app/Services/Setup ]; then find app/Services/Setup -type f ! -name 'SetupStateService.php' -delete; find app/Services/Setup -type d -empty -delete; fi",
-		"rm -f app/Services/Integrations/SetupProviderVerificationClient.php",
-		"rm -f tools/setup_foundation.php",
-		"rm -f tools/migrations/setup_foundation.php",
-		"if [ -d database/migrations ]; then find database/migrations -maxdepth 1 -type f -name '*setup*' -delete; fi",
-		"if [ -d tests/Unit/Setup ]; then rm -rf tests/Unit/Setup; fi",
-		"if [ -d tests/Feature/Setup ]; then rm -rf tests/Feature/Setup; fi",
-		"chown -R www-data:www-data " + shellQuote(panelInstallRoot),
-		"find " + shellQuote(panelInstallRoot) + " -type d -exec chmod 755 {} +",
-		"find " + shellQuote(panelInstallRoot) + " -type f -exec chmod 644 {} +",
-		"chmod -R 775 " + shellQuote(panelInstallRoot+"/storage") + " " + shellQuote(panelInstallRoot+"/bootstrap/cache") + " 2>/dev/null || true",
+		"rm -rf " + shellQuote(panelArchivePath) + " /tmp/novus_panel_extract /tmp/novus_pg_setup.sql",
+		"chmod 0755 /usr/local/bin/novus-panel /usr/local/bin/novus-id 2>/dev/null || true",
 	}, " && ")
 }
 
 func (r *Runner) generatePanelEnvironment(ctx context.Context, req SetupRequest, domain string) error {
-	appKey, err := generateLaravelAppKey()
-	if err != nil {
-		return err
-	}
 	masterKey, err := resolveInstallerMasterKey(req)
 	if err != nil {
 		return err
@@ -1378,72 +1266,84 @@ func (r *Runner) generatePanelEnvironment(ctx context.Context, req SetupRequest,
 	if err != nil {
 		return err
 	}
-	envContents := renderPanelEnvironment(req, buildFinishURL(domain, req.effectiveSSLMode()), appKey, masterKey, sharedSecret)
-	description := "generate panel env, runtime secrets, and write bootstrap files"
+	appURL := buildFinishURL(domain, req.effectiveSSLMode())
+	panelEnvContents := renderPanelEnvironment(req, appURL, "", masterKey, sharedSecret)
+	idEnvContents := renderGoIDEnvironment(domain)
+	description := "generate Go panel/id env, master.sealed, node.kek, and ECDSA signing key"
 
 	return r.runLocalAction(ctx, description, func() error {
-		uid, gid, err := lookupUserIDs("www-data")
+		novusUID, novusGID, err := lookupUserIDs("novus")
 		if err != nil {
 			return err
 		}
-		// Fix /etc/novus traversal permissions to allow PHP to reach /etc/novus/secrets
-		if err := ensureOwnedDirectory("/etc/novus", 0o755, 0, 0); err != nil {
+		idUID, idGID, err := lookupUserIDs("novus_id")
+		if err != nil {
 			return err
 		}
-		if err := ensureOwnedDirectory(panelInstallRoot, 0o755, uid, gid); err != nil {
+		if err := ensureOwnedDirectory(manifestDir, 0o755, 0, 0); err != nil {
 			return err
 		}
-		if err := ensureOwnedDirectory(panelSecretsDir, 0o750, uid, gid); err != nil {
+		if err := ensureOwnedDirectory(panelInstallRoot, 0o700, novusUID, novusGID); err != nil {
 			return err
 		}
-		if err := writeOwnedFile(moduleRegistryPublicKeysPath, moduleRegistryPublicKeysPayload, 0o640, uid, gid); err != nil {
+		if err := ensureOwnedDirectory(panelSecretsDir, 0o750, 0, novusGID); err != nil {
 			return err
 		}
-		if err := writeOwnedFile(panelSecretsEnvPath, []byte(envContents), 0o640, uid, gid); err != nil {
+		if err := ensureOwnedDirectory(filepath.Dir(panelNodeKEKPath), 0o700, novusUID, novusGID); err != nil {
 			return err
 		}
-		_ = os.Remove(filepath.Join(panelInstallRoot, ".env"))
-		if err := writeOwnedFile(masterKeyFilePath, []byte(masterKey+"\n"), 0o600, uid, gid); err != nil {
+		if err := ensureOwnedDirectory(filepath.Dir(idSignerKeyPath), 0o700, idUID, idGID); err != nil {
 			return err
 		}
-		if err := writeOwnedFile(pendingMasterKeyPath, []byte{}, 0o600, uid, gid); err != nil {
+
+		// Write master.sealed for systemd LoadCredential=master.sealed:/etc/novus/secrets/master.sealed
+		if err := writeOwnedFile(masterSealedPath, []byte(masterKey+"\n"), 0o600, 0, 0); err != nil {
+			return err
+		}
+		if err := writeOwnedFile(pendingMasterKeyPath, []byte{}, 0o600, 0, 0); err != nil {
+			return err
+		}
+		if err := writeOwnedFile(moduleRegistryPublicKeysPath, moduleRegistryPublicKeysPayload, 0o640, 0, novusGID); err != nil {
+			return err
+		}
+		if err := writeOwnedFile(panelSecretsEnvPath, []byte(panelEnvContents), 0o640, 0, novusGID); err != nil {
+			return err
+		}
+		if err := writeOwnedFile(idSecretsEnvPath, []byte(idEnvContents), 0o640, 0, idGID); err != nil {
 			return err
 		}
 		if sharedSecret != "" {
-			if err := writeOwnedFile(cloudflareSharedSecret, []byte(sharedSecret+"\n"), 0o600, uid, gid); err != nil {
+			if err := writeOwnedFile(cloudflareSharedSecret, []byte(sharedSecret+"\n"), 0o600, 0, novusGID); err != nil {
 				return err
 			}
 		}
 
-		// Generate and write .novus_canary using PHP to ensure 100% hash match with panel
-		phpScript := `<?php
-$key = "` + masterKey + `";
-$canary = hash_hmac('sha256', $key, php_uname('n'));
-$dir = '/www/panel/storage/app/secure';
-if (!is_dir($dir)) { mkdir($dir, 0700, true); chown($dir, 'www-data'); }
-$path = $dir . '/.novus_canary';
-file_put_contents($path, $canary . "\n");
-chmod($path, 0400);
-chown($path, 'www-data');
-`
-		tmpPhp := filepath.Join("/tmp", "novus_canary_gen.php")
-		if err := os.WriteFile(tmpPhp, []byte(phpScript), 0o644); err == nil {
-			_ = r.runPTYCommand(ctx, "sudo -u www-data php "+tmpPhp)
-			_ = os.Remove(tmpPhp)
+		// Generate node KEK (32 random bytes, base64) if not already present.
+		if _, statErr := os.Stat(panelNodeKEKPath); errors.Is(statErr, os.ErrNotExist) {
+			kek := make([]byte, 32)
+			if _, err := rand.Read(kek); err != nil {
+				return fmt.Errorf("node_kek_generate_failed:%w", err)
+			}
+			if err := writeOwnedFile(panelNodeKEKPath, []byte(base64.StdEncoding.EncodeToString(kek)+"\n"), 0o600, novusUID, novusGID); err != nil {
+				return err
+			}
 		}
 
-		// Cleanup any stale emergency files from previous failed runs
-		_ = os.Remove(filepath.Join(panelInstallRoot, "storage", "app", "secure", ".novus_emergency"))
-
-		// Generate and write jwt_secret
-		jwtSecretBytes := make([]byte, 32)
-		if _, err := rand.Read(jwtSecretBytes); err == nil {
-			jwtSecret := base64.StdEncoding.EncodeToString(jwtSecretBytes) + "\n"
-			writeOwnedFile(filepath.Join(panelSecretsDir, "jwt_secret"), []byte(jwtSecret), 0o400, uid, gid)
+		// Generate ECDSA P-256 OIDC signer key for novus-id if not already present.
+		if _, statErr := os.Stat(idSignerKeyPath); errors.Is(statErr, os.ErrNotExist) {
+			priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				return fmt.Errorf("id_signer_generate_failed:%w", err)
+			}
+			der, err := x509.MarshalPKCS8PrivateKey(priv)
+			if err != nil {
+				return fmt.Errorf("id_signer_marshal_failed:%w", err)
+			}
+			pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+			if err := writeOwnedFile(idSignerKeyPath, pemBytes, 0o600, idUID, idGID); err != nil {
+				return err
+			}
 		}
-
-		// Ensure full directory ownership is restored in case intermediate directories were created as root
-		exec.CommandContext(ctx, "chown", "-R", "www-data:www-data", panelInstallRoot).Run()
 
 		return nil
 	})
@@ -1771,25 +1671,7 @@ func (r *Runner) runPanelBootstrapJSONTask(ctx context.Context, description stri
 			return fmt.Errorf("panel_task_json_close_failed:%w", err)
 		}
 
-		phpCli := "php"
-		if path, err := exec.LookPath(phpBin()); err == nil {
-			phpCli = path
-		} else if path, err := exec.LookPath("php"); err == nil {
-			phpCli = path
-		}
-
-		cmd := exec.CommandContext(ctx, "sudo", "-u", "www-data", phpCli, phpPath, jsonPath)
-		cmd.Dir = panelInstallRoot
-		cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8")
-		output, err := cmd.CombinedOutput()
-		if len(output) > 0 {
-			r.writeLine(string(output))
-		}
-		if err != nil {
-			return fmt.Errorf("panel_task_failed:%s: %w", description, err)
-		}
-
-		return nil
+		return fmt.Errorf("legacy_php_bootstrap_removed: %s (configure via Go novus-panel env/API)", description)
 	})
 }
 
@@ -1899,18 +1781,35 @@ func renderNginxVHost(domain string) string {
 	listen 80;
 	listen [::]:80;
 	server_name %s;
-	root %s;
-	index index.php index.html;
 
-	location / {
-		try_files $uri $uri/ /index.php?$query_string;
+	client_max_body_size 64m;
+
+	location ^~ /.well-known/acme-challenge/ {
+		root %s;
+		default_type text/plain;
 	}
 
-	location ~ \.php$ {
-		include snippets/fastcgi-php.conf;
-		fastcgi_pass unix:/run/php/php8.5-fpm.sock;
-		fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
-		include fastcgi_params;
+	location ~ ^/api/nodes/[^/]+/os-lifecycle/(apply|major-upgrade|snapshots) {
+		proxy_read_timeout 600s;
+		proxy_send_timeout 600s;
+		proxy_next_upstream off;
+		proxy_set_header Host $http_host;
+		proxy_set_header X-Real-IP $remote_addr;
+		proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto $scheme;
+		proxy_pass http://%s;
+	}
+
+	location / {
+		proxy_http_version 1.1;
+		proxy_set_header Host $http_host;
+		proxy_set_header X-Real-IP $remote_addr;
+		proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto $scheme;
+		proxy_set_header Upgrade $http_upgrade;
+		proxy_set_header Connection "upgrade";
+		proxy_read_timeout 60s;
+		proxy_pass http://%s;
 	}
 
 	location ~ /\.(?!well-known).* {
@@ -1919,6 +1818,8 @@ func renderNginxVHost(domain string) string {
 %s}`,
 		nginxServerNames(domain),
 		panelPublicRoot,
+		panelHTTPAddr,
+		panelHTTPAddr,
 		nginxErrorPagesBlock,
 	)
 }
@@ -1932,24 +1833,41 @@ func renderNginxTLSVHost(domain string, certificatePath string, privateKeyPath s
 }
 
 server {
-	listen 443 ssl http2;
-	listen [::]:443 ssl http2;
+	listen 443 ssl;
+	listen [::]:443 ssl;
+	http2 on;
 	server_name %s;
-	root %s;
-	index index.php index.html;
 
 	ssl_certificate %s;
 	ssl_certificate_key %s;
 
-	location / {
-		try_files $uri $uri/ /index.php?$query_string;
+	add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+	add_header X-Content-Type-Options "nosniff" always;
+	add_header X-Frame-Options "SAMEORIGIN" always;
+
+	client_max_body_size 64m;
+
+	location ~ ^/api/nodes/[^/]+/os-lifecycle/(apply|major-upgrade|snapshots) {
+		proxy_read_timeout 600s;
+		proxy_send_timeout 600s;
+		proxy_next_upstream off;
+		proxy_set_header Host $http_host;
+		proxy_set_header X-Real-IP $remote_addr;
+		proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto $scheme;
+		proxy_pass http://%s;
 	}
 
-	location ~ \.php$ {
-		include snippets/fastcgi-php.conf;
-		fastcgi_pass unix:/run/php/php8.5-fpm.sock;
-		fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
-		include fastcgi_params;
+	location / {
+		proxy_http_version 1.1;
+		proxy_set_header Host $http_host;
+		proxy_set_header X-Real-IP $remote_addr;
+		proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto $scheme;
+		proxy_set_header Upgrade $http_upgrade;
+		proxy_set_header Connection "upgrade";
+		proxy_read_timeout 60s;
+		proxy_pass http://%s;
 	}
 
 	location ~ /\.(?!well-known).* {
@@ -1958,9 +1876,10 @@ server {
 %s}`,
 		nginxServerNames(domain),
 		nginxServerNames(domain),
-		panelPublicRoot,
 		certificatePath,
 		privateKeyPath,
+		panelHTTPAddr,
+		panelHTTPAddr,
 		nginxErrorPagesBlock,
 	)
 }
@@ -1983,87 +1902,151 @@ func customPrivateKeyPath(domain string) string {
 
 // [Duplicate normalizeDomain removed - canonical in runner.go]
 
-func renderPanelEnvironment(req SetupRequest, appURL string, appKey string, masterKey string, sharedSecret string) string {
-	integrations := integrationFieldLookup(req.normalizedIntegrations())
-	moduleRegistryURL := resolveInstallerModuleRegistryURL()
-	moduleBootstrapPool := resolveInstallerModuleBootstrapPool()
+func renderPanelEnvironment(req SetupRequest, appURL string, _ string, _ string, sharedSecret string) string {
+	jwtBytes := make([]byte, 32)
+	ptyBytes := make([]byte, 32)
+	_, _ = rand.Read(jwtBytes)
+	_, _ = rand.Read(ptyBytes)
 
 	lines := []string{
-		"APP_NAME=\"SGC-NOVUS OS\"",
-		"APP_ENV=production",
-		"APP_DEBUG=false",
-		"APP_INSTALLED=1",
-		"SETUP_ENABLED=0",
-		"SETUP_FORCE_ENABLED=0",
-		"APP_URL=" + quoteEnvValue(appURL),
-		"APP_KEY=" + quoteEnvValue(appKey),
-		"CORS_ALLOWED_ORIGIN=" + quoteEnvValue(appURL),
-		"PANEL_PUBLIC_BASE_URL=" + quoteEnvValue(appURL),
-		"TELEGRAM_AUTH_ORIGIN=" + quoteEnvValue(appURL),
-		"SECRETS_MASTER_KEY_FILE=" + quoteEnvValue(masterKeyFilePath),
-		"SECRETS_PENDING_MASTER_KEY_FILE=" + quoteEnvValue(pendingMasterKeyPath),
-		"DB_HOST=127.0.0.1",
-		"DB_PORT=3306",
-		"DB_DATABASE=" + quoteEnvValue(defaultOSDBName),
-		"DB_NAME=" + quoteEnvValue(defaultOSDBName),
-		"DB_USERNAME=" + quoteEnvValue(defaultSystemDBUser),
-		"DB_USER=" + quoteEnvValue(defaultSystemDBUser),
-		"DB_PASSWORD=" + quoteEnvValue(req.DBPanelPassword),
-		"OS_DB_HOST=127.0.0.1",
-		"OS_DB_PORT=3306",
-		"OS_DB_DATABASE=" + quoteEnvValue(defaultOSDBName),
-		"OS_DB_USERNAME=" + quoteEnvValue(defaultSystemDBUser),
-		"OS_DB_PASSWORD=" + quoteEnvValue(req.DBPanelPassword),
-		"ID_DB_HOST=127.0.0.1",
-		"ID_DB_PORT=3306",
-		"ID_DB_DATABASE=" + quoteEnvValue(defaultIDDBName),
-		"ID_DB_USERNAME=" + quoteEnvValue(defaultIdentityDBUser),
-		"ID_DB_PASSWORD=" + quoteEnvValue(req.DBPanelPassword),
-		"SD_DB_HOST=127.0.0.1",
-		"SD_DB_PORT=3306",
-		"SD_DB_DATABASE=" + quoteEnvValue(defaultSDDBName),
-		"SD_DB_USERNAME=" + quoteEnvValue(defaultSystemDBUser),
-		"SD_DB_PASSWORD=" + quoteEnvValue(req.DBPanelPassword),
-		"NOVUS_MASTER_KEY_BACKEND=" + quoteEnvValue(req.effectiveMasterKeyBackend()),
-		"NOVUS_MASTER_KEY_RUNTIME_PATH=" + quoteEnvValue("/dev/shm/novus_master.key"),
+		"NOVUS_PANEL_HTTP_ADDR=" + quoteEnvValue(panelHTTPAddr),
+		"NOVUS_PANEL_TRUSTED_PROXY_IP=127.0.0.1",
+		"NOVUS_PANEL_ENV_FILE=/dev/null",
+		"NOVUS_POSTGRES_DSN=" + quoteEnvValue("host=/var/run/postgresql port=5432 dbname="+defaultOSDBName+" user=novus"),
+		"NOVUS_ID_POSTGRES_DSN=" + quoteEnvValue("host=/var/run/postgresql port=5432 dbname="+defaultIDDBName+" user=novus"),
+		"NOVUS_PTY_ALLOWED_ORIGINS=" + quoteEnvValue(appURL),
+		"NOVUS_NODE_SECRET_KEK_FILE=" + quoteEnvValue(panelNodeKEKPath),
+		"NOVUS_PANEL_JWT_SECRET=" + quoteEnvValue(hex.EncodeToString(jwtBytes)),
+		"NOVUS_PTY_TICKET_SECRET=" + quoteEnvValue(hex.EncodeToString(ptyBytes)),
+		"NOVUS_LICENSE_ENFORCEMENT=off",
 		"NOVUS_SSL_MODE=" + quoteEnvValue(req.effectiveSSLMode()),
-		"NOVUS_MASTER_KEY_MODE=" + quoteEnvValue(req.effectiveMasterKeyMode()),
-		"NOVUS_MASTER_KEY=" + quoteEnvValue(masterKey),
-		"TELEGRAM_ENABLED=" + quoteEnvValue(strconv.FormatBool(integrationEnabled(req.normalizedIntegrations(), "telegram"))),
-		"TELEGRAM_BOT_TOKEN=" + quoteEnvValue(firstNonEmpty(integrationField(integrations, "telegram", "telegram_bot_token"), strings.TrimSpace(req.TelegramBotToken))),
-		"TELEGRAM_CHAT_ID=" + quoteEnvValue(firstNonEmpty(integrationField(integrations, "telegram", "telegram_admin_chat_id"), strings.TrimSpace(req.TelegramAdminID))),
-		"TELEGRAM_ADMIN_ID=" + quoteEnvValue(firstNonEmpty(integrationField(integrations, "telegram", "telegram_admin_chat_id"), strings.TrimSpace(req.TelegramAdminID))),
-		"TELEGRAM_CLIENT_ID=" + quoteEnvValue(integrationField(integrations, "telegram", "telegram_client_id")),
-		"TELEGRAM_CLIENT_SECRET=" + quoteEnvValue(integrationField(integrations, "telegram", "telegram_client_secret")),
-		"DISCORD_ENABLED=" + quoteEnvValue(strconv.FormatBool(integrationEnabled(req.normalizedIntegrations(), "discord_notifications"))),
-		"DISCORD_BOT_TOKEN=" + quoteEnvValue(firstNonEmpty(integrationField(integrations, "discord_notifications", "discord_bot_token"), strings.TrimSpace(req.DiscordBotToken))),
-		"DISCORD_ADMIN_ID=" + quoteEnvValue(firstNonEmpty(integrationField(integrations, "discord_notifications", "discord_admin_id"), strings.TrimSpace(req.DiscordAdminID))),
-		"SGC_DISCORD_CLIENT_ID=" + quoteEnvValue(integrationField(integrations, "discord", "discord_client_id")),
-		"SGC_DISCORD_CLIENT_SECRET=" + quoteEnvValue(firstNonEmpty(integrationField(integrations, "discord", "discord_client_secret"), integrationField(integrations, "discord_notifications", "discord_client_secret"))),
-		"SGC_GOOGLE_CLIENT_ID=" + quoteEnvValue(integrationField(integrations, "google", "google_client_id")),
-		"SGC_GOOGLE_CLIENT_SECRET=" + quoteEnvValue(integrationField(integrations, "google", "google_client_secret")),
-		"SGC_GITHUB_CLIENT_ID=" + quoteEnvValue(integrationField(integrations, "github", "github_client_id")),
-		"SGC_GITHUB_CLIENT_SECRET=" + quoteEnvValue(integrationField(integrations, "github", "github_client_secret")),
-		"STEAM_WEB_API_KEY=" + quoteEnvValue(integrationField(integrations, "steam", "steam_web_api_key")),
-		"NOVUS_CLOUDFLARE_KMS_WORKER_URL=" + quoteEnvValue(strings.TrimSpace(req.CloudflareKMS.WorkerURL)),
-		"NOVUS_CLOUDFLARE_KMS_SHARED_SECRET_FILE=" + quoteEnvValue(cloudflareSharedSecret),
-		"MODULE_REGISTRY_ENABLED=" + quoteEnvValue(strconv.FormatBool(moduleRegistryURL != "")),
-		"MODULE_REGISTRY_URL=" + quoteEnvValue(moduleRegistryURL),
+		"NOVUS_MASTER_KEY_BACKEND=" + quoteEnvValue(req.effectiveMasterKeyBackend()),
+		"MODULE_REGISTRY_URL=" + quoteEnvValue(resolveInstallerModuleRegistryURL()),
 		"MODULE_REGISTRY_SIGNATURE_KEYS_FILE=" + quoteEnvValue(moduleRegistryPublicKeysPath),
-		"MODULE_REGISTRY_SIGNATURE_KEY_ALLOWLIST=" + quoteEnvValue(moduleRegistrySignatureKeyID),
-		"MODULE_REGISTRY_SIGNATURE_DEFAULT_KEY_ID=" + quoteEnvValue(moduleRegistrySignatureKeyID),
-		"MODULE_REGISTRY_SIGNATURE_ALLOW_DEFAULT_FALLBACK=" + quoteEnvValue(strconv.FormatBool(false)),
 	}
-
-	if moduleBootstrapPool != "" {
-		lines = append(lines, "MODULE_REGISTRY_ALLOWED_MODULES="+quoteEnvValue(moduleBootstrapPool))
+	if sharedSecret != "" {
+		lines = append(lines, "NOVUS_CLOUDFLARE_KMS_SHARED_SECRET_FILE="+quoteEnvValue(cloudflareSharedSecret))
 	}
-
-	if req.effectiveMasterKeyBackend() == "tier2_cloudflare_zero_disk_kms" && sharedSecret != "" {
-		lines = append(lines, "NOVUS_CLOUDFLARE_KMS_SHARED_SECRET="+quoteEnvValue(sharedSecret))
-	}
-
 	return strings.Join(lines, "\n") + "\n"
+}
+
+func renderGoIDEnvironment(domain string) string {
+	issuer := "https://id." + strings.TrimSpace(domain)
+	lines := []string{
+		"NOVUS_ID_HTTP_ADDR=" + quoteEnvValue(idHTTPAddr),
+		"NOVUS_ID_ISSUER=" + quoteEnvValue(issuer),
+		"NOVUS_ID_POSTGRES_DSN=" + quoteEnvValue("host=/var/run/postgresql port=5432 dbname="+defaultIDDBName+" user="+defaultIdentityDBUser),
+		"NOVUS_ID_SIGNER_FILE=" + quoteEnvValue(idSignerKeyPath),
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func renderGoAgentEnvironment(panelURL string) string {
+	return strings.Join([]string{
+		"NOVUS_AGENT_PANEL_URL=" + quoteEnvValue(panelURL),
+		"NOVUS_AGENT_RESOURCE_PROFILE=\"standard\"",
+		"NOVUS_AGENT_VFS_POLICY_MODE=\"scoped_runtime\"",
+	}, "\n") + "\n"
+}
+
+func renderGoPanelSystemdUnit() string {
+	return `[Unit]
+Description=NOVUS Panel
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=novus
+Group=novus
+StateDirectory=novus-panel
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/novus-panel
+EnvironmentFile=/etc/novus/secrets/novus-panel.env
+Environment=NOVUS_PANEL_ENV_FILE=/dev/null
+LoadCredential=master.sealed:/etc/novus/secrets/master.sealed
+ExecStart=/usr/local/bin/novus-panel --production
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+SystemCallFilter=~@mount @raw-io @reboot @swap @privileged
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
+`
+}
+
+func renderGoIDSystemdUnit() string {
+	return `[Unit]
+Description=NOVUS-ID OpenID Connect Provider
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=novus_id
+Group=novus_id
+EnvironmentFile=/etc/novus/secrets/novus-id.env
+ExecStartPre=/usr/local/bin/novus-id --check
+ExecStart=/usr/local/bin/novus-id
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
+`
+}
+
+func renderGoAgentSystemdUnit() string {
+	return `[Unit]
+Description=NOVUS Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/novus/novus-agent.env
+ExecStart=/usr/local/bin/novus-agent
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+`
 }
 
 func resolveInstallerModuleRegistryURL() string {
@@ -2139,9 +2122,61 @@ $secret = bin2hex(random_bytes(32));
 $stmt = $conn->prepare("INSERT INTO panel_nodes (node_uuid, node_agent_id, name, location, is_public, status, host, port, secret_key, connection_type, created_at, updated_at) VALUES (UUID(), ?, 'Local Node', 'Local', 0, 'active', '127.0.0.1', 9443, ?, 'direct', NOW(), NOW())");
 $stmt->execute([$agentId, $secret]);
 $domain = "` + escapedPanelURL + `";
-$env = "NOVUS_AGENT_PANEL_URL=\"{$domain}\"\nNOVUS_AGENT_ID=\"{$agentId}\"\nNOVUS_AGENT_SHARED_SECRET=\"{$secret}\"\n";
+$profile = strtolower(trim((string) getenv('NOVUS_AGENT_RESOURCE_PROFILE')));
+if (!in_array($profile, ['tiny', 'standard', 'performance'], true)) {
+	$profile = 'standard';
+}
+$env = "NOVUS_AGENT_PANEL_URL=\"{$domain}\"\nNOVUS_AGENT_ID=\"{$agentId}\"\nNOVUS_AGENT_SHARED_SECRET=\"{$secret}\"\nNOVUS_AGENT_RESOURCE_PROFILE=\"{$profile}\"\n";
 file_put_contents('/tmp/novus-agent.env', $env);
 chmod('/tmp/novus-agent.env', 0600);
+`
+}
+
+func renderAgentResourceProfileDropIn(profile string) string {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case "tiny":
+		return `[Service]
+MemoryMax=128M
+CPUQuota=20%
+TasksMax=1024
+`
+	case "performance":
+		return `[Service]
+MemoryMax=512M
+CPUQuota=80%
+TasksMax=4096
+`
+	default:
+		return `[Service]
+MemoryMax=256M
+CPUQuota=40%
+TasksMax=2048
+`
+	}
+}
+
+func renderAgentResourceProfileApplyCommand() string {
+	return `set -e
+PROFILE="$(awk -F= '/^NOVUS_AGENT_RESOURCE_PROFILE=/{gsub(/\"/,"",$2);print tolower($2)}' /etc/novus/novus-agent.env | tail -n1)"
+if [ -z "$PROFILE" ]; then PROFILE="standard"; fi
+mkdir -p /etc/systemd/system/novus-agent.service.d
+case "$PROFILE" in
+	tiny)
+		cat << 'EOF' > /etc/systemd/system/novus-agent.service.d/20-resource-profile.conf
+__DROPIN_TINY__
+EOF
+		;;
+	performance)
+		cat << 'EOF' > /etc/systemd/system/novus-agent.service.d/20-resource-profile.conf
+__DROPIN_PERFORMANCE__
+EOF
+		;;
+	*)
+		cat << 'EOF' > /etc/systemd/system/novus-agent.service.d/20-resource-profile.conf
+__DROPIN_STANDARD__
+EOF
+		;;
+esac
 `
 }
 
@@ -2423,17 +2458,6 @@ func ignorePTYReadError(err error) bool {
 	}
 
 	return strings.Contains(strings.ToLower(err.Error()), "input/output error")
-}
-
-// phpPkg returns the full Debian package name for a PHP extension or SAPI.
-// Example: phpPkg("fpm") → "php8.5-fpm", phpPkg("mysql") → "php8.5-mysql".
-func phpPkg(name string) string {
-	return "php" + defaultPHPVersion + "-" + name
-}
-
-// phpBin returns the PHP CLI binary name for the configured default version.
-func phpBin() string {
-	return "php" + defaultPHPVersion
 }
 
 type platformProfile struct {

@@ -296,50 +296,45 @@ func TestRenderPanelEnvironment(t *testing.T) {
 			}},
 		},
 	}
-	env := renderPanelEnvironment(req, "https://panel.example.com", "base64:appkey", "MASTERKEY", "")
+	env := renderPanelEnvironment(req, "https://panel.example.com", "", "MASTERKEY", "")
 
 	mustContain := []string{
-		"APP_ENV=production",
-		"APP_INSTALLED=1",
-		"SETUP_ENABLED=0",
-		"SETUP_FORCE_ENABLED=0",
-		`APP_URL="https://panel.example.com"`,
-		"DB_PORT=3306",
-		`NOVUS_MASTER_KEY="MASTERKEY"`,
+		`NOVUS_PANEL_HTTP_ADDR="127.0.0.1:18087"`,
+		"NOVUS_PANEL_TRUSTED_PROXY_IP=127.0.0.1",
+		"NOVUS_PANEL_ENV_FILE=/dev/null",
+		`NOVUS_POSTGRES_DSN="host=/var/run/postgresql port=5432 dbname=novus_os user=novus"`,
+		`NOVUS_ID_POSTGRES_DSN="host=/var/run/postgresql port=5432 dbname=novus_id user=novus"`,
+		`NOVUS_PTY_ALLOWED_ORIGINS="https://panel.example.com"`,
+		`NOVUS_NODE_SECRET_KEK_FILE="/etc/novus/panel-go/node.kek"`,
+		`NOVUS_PANEL_JWT_SECRET="`,
+		`NOVUS_PTY_TICKET_SECRET="`,
 		`MODULE_REGISTRY_SIGNATURE_KEYS_FILE="/etc/novus/secrets/module_registry_public_keys.json"`,
-		`MODULE_REGISTRY_SIGNATURE_KEY_ALLOWLIST="sgc-novus-modules"`,
-		`MODULE_REGISTRY_SIGNATURE_DEFAULT_KEY_ID="sgc-novus-modules"`,
-		`MODULE_REGISTRY_SIGNATURE_ALLOW_DEFAULT_FALLBACK="false"`,
-		"TELEGRAM_ENABLED=\"true\"",
-		`TELEGRAM_BOT_TOKEN="BOT:TOK"`,
-		`TELEGRAM_CHAT_ID="12345"`,
 	}
 	for _, frag := range mustContain {
 		if !strings.Contains(env, frag) {
 			t.Errorf("env missing %q\n--- env ---\n%s", frag, env)
 		}
 	}
-
-	// Password with double-quote must be escaped, never raw.
-	if strings.Contains(env, `DB_PASSWORD="p@ss"word"`) {
-		t.Error("DB password must be escaped, not raw")
-	}
-	if !strings.Contains(env, `DB_PASSWORD="p@ss\"word"`) {
-		t.Error("DB password must be backslash-escaped")
+	for _, forbid := range []string{"APP_KEY=", "DB_PORT=3306", "NOVUS_MASTER_KEY="} {
+		if strings.Contains(env, forbid) {
+			t.Errorf("Go panel env must not emit legacy %q", forbid)
+		}
 	}
 }
 
 func TestRenderPanelEnvironmentCloudflareSharedSecret(t *testing.T) {
 	req := SetupRequest{MasterKeyBackend: "tier2"}
-	env := renderPanelEnvironment(req, "https://x", "k", "m", "SHARED")
-	if !strings.Contains(env, `NOVUS_CLOUDFLARE_KMS_SHARED_SECRET="SHARED"`) {
-		t.Error("expected shared secret line for tier2 backend")
+	env := renderPanelEnvironment(req, "https://x", "", "m", "SHARED")
+	if !strings.Contains(env, `NOVUS_CLOUDFLARE_KMS_SHARED_SECRET_FILE="/etc/novus/secrets/cloudflare_kms_shared_secret"`) {
+		t.Error("expected shared secret file line when secret is supplied")
+	}
+	if strings.Contains(env, `NOVUS_CLOUDFLARE_KMS_SHARED_SECRET="SHARED"`) {
+		t.Error("Go panel env must not inline raw shared secret")
 	}
 
-	// Default backend must NOT emit the inline shared secret.
-	env2 := renderPanelEnvironment(SetupRequest{}, "https://x", "k", "m", "SHARED")
-	if strings.Contains(env2, "NOVUS_CLOUDFLARE_KMS_SHARED_SECRET=\"SHARED\"") {
-		t.Error("default backend must not emit inline shared secret")
+	env2 := renderPanelEnvironment(SetupRequest{}, "https://x", "", "m", "")
+	if strings.Contains(env2, "NOVUS_CLOUDFLARE_KMS_SHARED_SECRET") {
+		t.Error("empty shared secret must not emit KMS secret env line")
 	}
 }
 

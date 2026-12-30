@@ -10,36 +10,42 @@ func TestSystemAndStackCommands(t *testing.T) {
 		t.Error("system deps should install packages")
 	}
 	stack := stackInstallCommand()
-	for _, want := range []string{"nginx", "mariadb-server", "php8.5-fpm", "certbot"} {
+	for _, want := range []string{"nginx", "postgresql", "postgresql-client", "certbot", "useradd --system"} {
 		if !strings.Contains(stack, want) {
 			t.Errorf("stack install missing %q", want)
+		}
+	}
+	for _, forbid := range []string{"mariadb-server", "php8", "php-fpm", "composer"} {
+		if strings.Contains(stack, forbid) {
+			t.Errorf("Go stack install must not reference legacy %q", forbid)
 		}
 	}
 }
 
 func TestRepositoriesCommandPerPlatform(t *testing.T) {
 	debian := repositoriesCommand(platformProfile{ID: "debian", VersionID: "12"})
-	if !strings.Contains(debian, "sury.org") {
-		t.Error("debian repo should use sury.org")
+	if !strings.Contains(debian, "apt.postgresql.org") || !strings.Contains(debian, "bookworm") {
+		t.Error("debian repo should use PGDG bookworm")
 	}
 	ubuntu := repositoriesCommand(platformProfile{ID: "ubuntu", VersionID: "24.04"})
-	if !strings.Contains(ubuntu, "ondrej/php") {
-		t.Error("ubuntu repo should use ondrej ppa")
+	if !strings.Contains(ubuntu, "apt.postgresql.org") || !strings.Contains(ubuntu, "noble") {
+		t.Error("ubuntu repo should use PGDG noble")
+	}
+	if strings.Contains(ubuntu, "ondrej/php") || strings.Contains(debian, "sury.org") {
+		t.Error("repositories must not add legacy PHP PPAs")
 	}
 }
 
-func TestMariaDBConfigurationCommandEscapes(t *testing.T) {
-	req := SetupRequest{DBRootPassword: "r'oot", DBPanelPassword: "p'anel"}
-	cmd := mariaDBConfigurationCommand(req)
-	if !strings.Contains(cmd, "CREATE DATABASE IF NOT EXISTS") {
-		t.Error("should create databases")
-	}
-	// Implementation uses printf to write SQL to temp file, then pipes to mariadb/mysql.
-	if !strings.Contains(cmd, "novus_db_setup.sql") {
-		t.Error("should use temp SQL file approach")
-	}
-	if !strings.Contains(cmd, "mariadb <") && !strings.Contains(cmd, "mysql <") {
-		t.Error("should pipe SQL file to mariadb or mysql")
+func TestPostgresConfigurationCommandLeastPrivilege(t *testing.T) {
+	cmd := postgresConfigurationCommand(SetupRequest{})
+	for _, want := range []string{
+		"NOSUPERUSER NOCREATEDB NOCREATEROLE",
+		"novus_os", "novus_id", "novus_sd", "novus_panel",
+		"sudo -u postgres psql -v ON_ERROR_STOP=1",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("postgres setup missing %q", want)
+		}
 	}
 }
 
@@ -77,7 +83,6 @@ func TestNginxAndSSLCommandModes(t *testing.T) {
 		t.Error("custom should write TLS vhost")
 	}
 
-	// IP host without custom SSL downgrades to plain HTTP (no certbot).
 	ip := base
 	ip.SSLMode = "letsencrypt"
 	if cmd := nginxAndSSLCommand(ip, "192.168.1.10", "admin@example.com"); strings.Contains(cmd, "certbot") {
@@ -85,18 +90,53 @@ func TestNginxAndSSLCommandModes(t *testing.T) {
 	}
 }
 
-func TestPanelCommands(t *testing.T) {
-	if !strings.Contains(panelDeploymentCommand("https://example.com/panel.zip", ""), "unzip") {
-		t.Error("deployment should unzip archive")
+func TestGoPanelCommands(t *testing.T) {
+	deploy := panelDeploymentCommand("https://example.com/novus-panel-go-linux-amd64.tar.gz", "")
+	for _, want := range []string{"tar -tzf", "/usr/local/bin/novus-panel", "/usr/local/bin/novus-id"} {
+		if !strings.Contains(deploy, want) {
+			t.Errorf("panel deploy missing %q", want)
+		}
 	}
-	if !strings.Contains(panelBridgeCommand(), "novus:migrate-nodes") {
-		t.Error("bridge should reference novus:migrate-nodes")
+	for _, forbid := range []string{"unzip", "composer", "www-data"} {
+		if strings.Contains(deploy, forbid) {
+			t.Errorf("Go panel deploy must not reference legacy %q", forbid)
+		}
 	}
-	if !strings.Contains(panelBridgeCommand(), "sudo -u www-data") {
-		t.Error("bridge should run composer/artisan as www-data")
+	bridge := panelBridgeCommand()
+	if !strings.Contains(bridge, "migrations_pg") || !strings.Contains(bridge, "psql") {
+		t.Error("bridge should apply PostgreSQL migrations")
 	}
-	if !strings.Contains(panelSetupStripCommand(), "SetupController.php") {
-		t.Error("strip should remove setup controller")
+	if strings.Contains(bridge, "composer") || strings.Contains(bridge, "artisan") {
+		t.Error("bridge must not reference composer or artisan")
+	}
+}
+
+func TestRenderGoSystemdAndEnv(t *testing.T) {
+	panelUnit := renderGoPanelSystemdUnit()
+	for _, want := range []string{"User=novus", "LoadCredential=master.sealed:/etc/novus/secrets/master.sealed", "ExecStart=/usr/local/bin/novus-panel --production"} {
+		if !strings.Contains(panelUnit, want) {
+			t.Errorf("panel systemd unit missing %q", want)
+		}
+	}
+	idUnit := renderGoIDSystemdUnit()
+	for _, want := range []string{"User=novus_id", "ExecStartPre=/usr/local/bin/novus-id --check", "ExecStart=/usr/local/bin/novus-id"} {
+		if !strings.Contains(idUnit, want) {
+			t.Errorf("novus-id systemd unit missing %q", want)
+		}
+	}
+	panelEnv := renderPanelEnvironment(SetupRequest{}, "https://panel.example.com", "", "", "")
+	for _, want := range []string{"NOVUS_PANEL_HTTP_ADDR=", "NOVUS_POSTGRES_DSN=", "NOVUS_ID_POSTGRES_DSN=", "NOVUS_NODE_SECRET_KEK_FILE=", "NOVUS_PANEL_JWT_SECRET="} {
+		if !strings.Contains(panelEnv, want) {
+			t.Errorf("panel env missing %q", want)
+		}
+	}
+	idEnv := renderGoIDEnvironment("example.com")
+	if !strings.Contains(idEnv, "NOVUS_ID_ISSUER=\"https://id.example.com\"") || !strings.Contains(idEnv, "NOVUS_ID_SIGNER_FILE=") {
+		t.Errorf("id env unexpected: %s", idEnv)
+	}
+	setup := systemdSetupCommand()
+	if !strings.Contains(setup, "novus-id.service") || !strings.Contains(setup, "novus-panel.service") {
+		t.Error("systemdSetupCommand should install both Go units")
 	}
 }
 
@@ -105,37 +145,42 @@ func TestRenderNginxVHost(t *testing.T) {
 	if !strings.Contains(vhost, "server_name panel.example.com") {
 		t.Error("missing server_name")
 	}
-	if !strings.Contains(vhost, "php8.5-fpm.sock") {
-		t.Error("missing php-fpm socket")
+	if !strings.Contains(vhost, "proxy_pass http://127.0.0.1:18087") {
+		t.Error("missing Go panel proxy_pass")
+	}
+	if strings.Contains(vhost, "php") || strings.Contains(vhost, "fastcgi") {
+		t.Error("Nginx vhost must not reference PHP/fastcgi")
 	}
 }
 
 func TestRenderNginxTLSVHost(t *testing.T) {
 	vhost := renderNginxTLSVHost("panel.example.com", "/c.pem", "/k.pem")
-	if !strings.Contains(vhost, "ssl_certificate /c.pem;") {
-		t.Error("missing certificate path")
-	}
-	if !strings.Contains(vhost, "ssl_certificate_key /k.pem;") {
-		t.Error("missing key path")
-	}
-	if !strings.Contains(vhost, "return 301 https://") {
-		t.Error("missing http->https redirect")
+	for _, want := range []string{
+		"ssl_certificate /c.pem;",
+		"ssl_certificate_key /k.pem;",
+		"return 301 https://",
+		"Strict-Transport-Security",
+		"proxy_pass http://127.0.0.1:18087",
+		"proxy_read_timeout 600s;",
+	} {
+		if !strings.Contains(vhost, want) {
+			t.Errorf("TLS vhost missing %q", want)
+		}
 	}
 }
 
-func TestRenderLocalAgentBootstrapScriptContainsPanelURL(t *testing.T) {
-	script := renderLocalAgentBootstrapScript("https://panel.example.com")
-	if !strings.Contains(script, `$domain = "https://panel.example.com";`) {
-		t.Error("bootstrap script should embed normalized panel URL")
+func TestRenderAgentResourceProfileDropIn(t *testing.T) {
+	standard := renderAgentResourceProfileDropIn("standard")
+	if !strings.Contains(standard, "MemoryMax=256M") || !strings.Contains(standard, "CPUQuota=40%") {
+		t.Error("standard profile should set 256M/40%")
 	}
-	if !strings.Contains(script, `NOVUS_AGENT_PANEL_URL=\"{$domain}\"`) {
-		t.Error("bootstrap script should write NOVUS_AGENT_PANEL_URL into novus-agent.env")
+	tiny := renderAgentResourceProfileDropIn("tiny")
+	if !strings.Contains(tiny, "MemoryMax=128M") || !strings.Contains(tiny, "CPUQuota=20%") {
+		t.Error("tiny profile should set 128M/20%")
 	}
-	if !strings.Contains(script, `NOVUS_AGENT_ID=\"{$agentId}\"`) {
-		t.Error("bootstrap script should write NOVUS_AGENT_ID into novus-agent.env")
-	}
-	if !strings.Contains(script, `NOVUS_AGENT_SHARED_SECRET=\"{$secret}\"`) {
-		t.Error("bootstrap script should write NOVUS_AGENT_SHARED_SECRET into novus-agent.env")
+	performance := renderAgentResourceProfileDropIn("performance")
+	if !strings.Contains(performance, "MemoryMax=512M") || !strings.Contains(performance, "CPUQuota=80%") {
+		t.Error("performance profile should set 512M/80%")
 	}
 }
 

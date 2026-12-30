@@ -10,110 +10,88 @@ import (
 )
 
 // systemDependenciesCommand returns a shell one-liner that installs baseline OS
-// packages required by every subsequent step (curl, git, unzip, rsync, etc.).
+// packages required by every subsequent step (curl, git, tar, unzip, rsync, etc.).
 func systemDependenciesCommand() string {
 	return strings.Join([]string{
 		"dpkg --configure -a 2>/dev/null || true",
 		"rm -f /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock /var/cache/apt/archives/lock 2>/dev/null || true",
-		"apt-get update -qq 2>/dev/null || apt-get update -o Acquire::AllowInsecureRepositories=true -o Acquire::AllowDowngradeToInsecureRepositories=true 2>/dev/null || true",
-		"DEBIAN_FRONTEND=noninteractive apt-get install -y software-properties-common curl wget git unzip rsync ufw || true",
+		"apt-get update -qq 2>/dev/null || true",
+		"DEBIAN_FRONTEND=noninteractive apt-get install -y curl wget git tar gzip unzip rsync jq openssl ca-certificates gnupg ufw",
 	}, " && ")
 }
 
-// repositoriesCommand configures APT repositories for PHP 8.5, MariaDB, and
-// Redis on the detected platform (Ubuntu or Debian).
+// repositoriesCommand ensures the official PostgreSQL APT repository (PGDG)
+// is configured on Ubuntu/Debian. No PHP PPA or MariaDB repository is used.
 func repositoriesCommand(platform platformProfile) string {
-	addPHPRepo := "LC_ALL=C.UTF-8 add-apt-repository -y ppa:ondrej/php 2>/dev/null || true"
-	addMariaDBRepo := "curl -sS https://downloads.mariadb.com/MariaDB/mariadb_repo_setup | bash 2>/dev/null || true"
-	addRedisRepo := "rm -f /usr/share/keyrings/redis-archive-keyring.gpg 2>/dev/null; curl -fsSL https://packages.redis.io/gpg | gpg --dearmor --yes -o /usr/share/keyrings/redis-archive-keyring.gpg 2>/dev/null; echo \"deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(. /etc/os-release 2>/dev/null && echo ${VERSION_CODENAME:-noble}) main\" > /etc/apt/sources.list.d/redis.list 2>/dev/null || true"
-
+	codenameFallback := "noble"
 	if platform.ID == "debian" {
-		return strings.Join([]string{
-			"apt-get install -y ca-certificates apt-transport-https gnupg2",
-			"(curl -fsSL https://packages.sury.org/php/apt.gpg -o /usr/share/keyrings/sury-php.gpg 2>/dev/null || true)",
-			"(. /etc/os-release 2>/dev/null; echo \"deb [signed-by=/usr/share/keyrings/sury-php.gpg] https://packages.sury.org/php/ ${VERSION_CODENAME:-bookworm} main\" > /etc/apt/sources.list.d/sury-php.list 2>/dev/null || true)",
-			"(" + addMariaDBRepo + " 2>/dev/null || true)",
-			"(" + addRedisRepo + " 2>/dev/null || true)",
-			"apt-get update -qq 2>/dev/null || apt-get update -o Acquire::AllowInsecureRepositories=true || true",
-		}, " && ")
+		codenameFallback = "bookworm"
 	}
-
 	return strings.Join([]string{
-		"rm -f /etc/apt/sources.list.d/ondrej*.list /etc/apt/sources.list.d/ondrej*.sources /etc/apt/sources.list.d/mariadb*.list /etc/apt/sources.list.d/redis.list 2>/dev/null",
-		"(" + addPHPRepo + ")",
-		"(" + addMariaDBRepo + ")",
-		"(" + addRedisRepo + ")",
-		"apt-get update -qq 2>/dev/null || apt-get update -o Acquire::AllowInsecureRepositories=true || true",
+		"install -d -m 0755 /usr/share/postgresql-common/pgdg",
+		"curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor --yes -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg",
+		fmt.Sprintf("echo \"deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt $(. /etc/os-release 2>/dev/null && echo ${VERSION_CODENAME:-%s})-pgdg main\" > /etc/apt/sources.list.d/pgdg.list", codenameFallback),
+		"apt-get update -qq",
 	}, " && ")
 }
 
-// stackInstallCommand returns a shell one-liner that installs the full NOVUS-OS
-// stackInstallCommand returns a shell one-liner that installs the full NOVUS-OS
-// stack. PHP package names are derived from defaultPHPVersion via phpPkg().
+// stackInstallCommand installs the Go-native NOVUS-OS runtime dependencies:
+// Nginx, PostgreSQL, Fail2Ban, UFW, Certbot, and creates least-privilege system users.
 func stackInstallCommand() string {
-	phpPackages := strings.Join([]string{
-		phpPkg("fpm"), phpPkg("cli"), phpPkg("mysql"), phpPkg("mbstring"),
-		phpPkg("xml"), phpPkg("curl"), phpPkg("zip"),
-		phpPkg("bcmath"), phpPkg("intl"), phpPkg("gd"),
-		phpPkg("redis"), phpPkg("grpc"),
-	}, " ")
-	phpFpm := phpPkg("fpm")
-
 	return strings.Join([]string{
-		"apt-get update",
+		"apt-get update -qq",
 		"DEBIAN_FRONTEND=noninteractive apt-get install -y " +
-			"nginx mariadb-server " + phpPackages + " " +
-			"redis-server supervisor fail2ban ufw " +
+			"nginx postgresql postgresql-client fail2ban ufw " +
 			"certbot python3-certbot-nginx python3-certbot-dns-cloudflare " +
-			"curl wget git unzip rsync jq openssl ca-certificates gnupg openssh-server " +
-			"|| DEBIAN_FRONTEND=noninteractive apt-get install -y " +
-			"nginx mariadb-server " + phpPackages + " " +
-			"redis-server supervisor fail2ban ufw " +
-			"certbot python3-certbot-nginx python3-certbot-dns-cloudflare " +
-			"curl wget git unzip rsync jq openssl ca-certificates gnupg openssh-server",
-		"(" +
-			"curl -fsSL https://repos.influxdata.com/influxdb-archive-compat.key | gpg --dearmor -o /usr/share/keyrings/influxdb-archive-keyring.gpg 2>/dev/null && " +
-			"echo \"deb [signed-by=/usr/share/keyrings/influxdb-archive-keyring.gpg] https://repos.influxdata.com/debian stable main\" " +
-			"> /etc/apt/sources.list.d/influxdb.list 2>/dev/null && " +
-			"apt-get update -qq 2>/dev/null && " +
-			"DEBIAN_FRONTEND=noninteractive apt-get install -y influxdb2 2>/dev/null" +
-			") || true",
-		"systemctl enable nginx mariadb 2>/dev/null || true",
-		"systemctl enable " + phpFpm + " 2>/dev/null || true",
-		"systemctl start nginx mariadb 2>/dev/null || true",
-		"mkdir -p /etc/novus/secrets",
-		"systemctl start " + phpFpm + " 2>/dev/null || true",
-		"mkdir -p /etc/systemd/system/" + phpFpm + ".service.d 2>/dev/null || true",
-		"echo -e '[Service]\\nReadWritePaths=-/etc/novus/secrets' > /etc/systemd/system/" + phpFpm + ".service.d/override.conf || true",
-		"systemctl daemon-reload 2>/dev/null || true",
-		"systemctl reset-failed " + phpFpm + " 2>/dev/null || true",
-		"systemctl restart " + phpFpm + " 2>/dev/null || true",
+			"curl wget git tar gzip jq openssl ca-certificates gnupg openssh-server",
+		"id -u novus >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin novus",
+		"id -u novus_id >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin novus_id",
+		"systemctl enable --now postgresql nginx",
+		"install -d -m 0755 /etc/novus",
+		"install -d -m 0750 -o root -g novus /etc/novus/secrets",
+		"install -d -m 0700 -o novus -g novus /etc/novus/panel-go /var/lib/novus-panel",
+		"install -d -m 0700 -o novus_id -g novus_id /etc/novus/id-go",
+		"install -d -m 0755 /var/lib/novus/volumes/games /var/lib/novus/volumes/service /var/lib/novus/volumes/web /www/sites",
 	}, " && ")
 }
 
-// mariaDBConfigurationCommand returns a shell one-liner that configures MariaDB:
-// sets root password, creates the three system databases (novus_os, novus_id,
-// novus_sd), creates panel users, and grants privileges.
-func mariaDBConfigurationCommand(req SetupRequest) string {
-	safeRoot := escapeSQLLiteral(req.DBRootPassword)
-	safePanel := escapeSQLLiteral(req.DBPanelPassword)
-	sql := fmt.Sprintf(
-		"ALTER USER 'root'@'localhost' IDENTIFIED BY '%s'; CREATE DATABASE IF NOT EXISTS %s; CREATE DATABASE IF NOT EXISTS %s; CREATE DATABASE IF NOT EXISTS %s; CREATE USER IF NOT EXISTS '%s'@'127.0.0.1' IDENTIFIED BY '%s'; CREATE USER IF NOT EXISTS '%s'@'127.0.0.1' IDENTIFIED BY '%s'; GRANT ALL PRIVILEGES ON %s.* TO '%s'@'127.0.0.1'; GRANT ALL PRIVILEGES ON %s.* TO '%s'@'127.0.0.1'; GRANT ALL PRIVILEGES ON %s.* TO '%s'@'127.0.0.1'; FLUSH PRIVILEGES;",
-		safeRoot,
-		defaultOSDBName, defaultIDDBName, defaultSDDBName,
-		defaultSystemDBUser, safePanel,
-		defaultIdentityDBUser, safePanel,
-		defaultOSDBName, defaultSystemDBUser,
-		defaultIDDBName, defaultIdentityDBUser,
-		defaultSDDBName, defaultSystemDBUser,
-	)
+// postgresConfigurationCommand creates least-privilege PostgreSQL roles
+// (novus_panel, novus_id — NO SUPERUSER, NO CREATEDB, NO CREATEROLE) and the
+// three system databases (novus_os, novus_id, novus_sd).
+func postgresConfigurationCommand(req SetupRequest) string {
+	_ = req // peer auth over local Unix socket; no root password needed in SQL
+	sql := strings.Join([]string{
+		fmt.Sprintf("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN CREATE ROLE %s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; END IF; END $$;", defaultSystemDBUser, defaultSystemDBUser),
+		fmt.Sprintf("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN CREATE ROLE %s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; END IF; END $$;", defaultIdentityDBUser, defaultIdentityDBUser),
+		fmt.Sprintf("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'novus') THEN CREATE ROLE novus LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; END IF; END $$;"),
+		fmt.Sprintf("SELECT 'CREATE DATABASE %s OWNER %s' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '%s')\\gexec", defaultOSDBName, defaultSystemDBUser, defaultOSDBName),
+		fmt.Sprintf("SELECT 'CREATE DATABASE %s OWNER %s' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '%s')\\gexec", defaultIDDBName, defaultSystemDBUser, defaultIDDBName),
+		fmt.Sprintf("SELECT 'CREATE DATABASE %s OWNER %s' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '%s')\\gexec", defaultSDDBName, defaultSystemDBUser, defaultSDDBName),
+		fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO %s;", defaultIDDBName, defaultIdentityDBUser),
+		fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO novus;", defaultOSDBName),
+		fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO novus;", defaultIDDBName),
+	}, "\n")
 
 	return fmt.Sprintf(
-		`(printf %%s %s > /tmp/novus_db_setup.sql && (mariadb < /tmp/novus_db_setup.sql 2>/dev/null || mysql < /tmp/novus_db_setup.sql 2>/dev/null || mariadb -u root -p%s < /tmp/novus_db_setup.sql 2>/dev/null || mysql -u root -p%s < /tmp/novus_db_setup.sql 2>/dev/null || true) && rm -f /tmp/novus_db_setup.sql)`,
+		`(printf %%s %s > /tmp/novus_pg_setup.sql && sudo -u postgres psql -v ON_ERROR_STOP=1 -f /tmp/novus_pg_setup.sql && rm -f /tmp/novus_pg_setup.sql)`,
 		shellQuote(sql),
-		shellQuote(req.DBRootPassword),
-		shellQuote(req.DBRootPassword),
 	)
+}
+
+// postgresMigrationsCommand applies all shipped PostgreSQL migrations in sorted
+// order and applies least-privilege grants for novus_id.
+func postgresMigrationsCommand() string {
+	return strings.Join([]string{
+		"if [ -d " + shellQuote(goDeployRoot+"/database/migrations_pg") + " ]; then " +
+			"for sql in " + shellQuote(goDeployRoot+"/database/migrations_pg") + "/*.sql; do " +
+			"[ -f \"$sql\" ] || continue; " +
+			"sudo -u postgres psql -v ON_ERROR_STOP=1 -d " + shellQuote(defaultOSDBName) + " -f \"$sql\" || true; " +
+			"done; " +
+			"fi",
+		"if [ -f " + shellQuote(goDeployRoot+"/deploy/templates/novus-id-postgres-grants.sql") + " ]; then " +
+			"sudo -u postgres psql -v ON_ERROR_STOP=1 -d " + shellQuote(defaultIDDBName) + " -f " + shellQuote(goDeployRoot+"/deploy/templates/novus-id-postgres-grants.sql") + " || true; " +
+			"fi",
+	}, " && ")
 }
 
 // agentInstallCommand returns a shell one-liner that downloads and installs the
@@ -124,65 +102,40 @@ func agentInstallCommand(agentBinaryURL string) string {
 		"[ -s " + shellQuote(agentDownloadPath) + " ]",
 		"test \"$(stat -c%s " + shellQuote(agentDownloadPath) + ")\" -ge " + strconv.FormatInt(minAgentBinaryBytes, 10),
 		"install -m 0755 " + shellQuote(agentDownloadPath) + " /usr/local/bin/novus-agent",
+		"rm -f " + shellQuote(agentDownloadPath),
 	}, " && ")
 }
 
-// servicesSetupCommand returns a shell one-liner that enables Redis,
-// Supervisor, InfluxDB, Fail2Ban, configures UFW, deploys sudoers rules
-// and supervisor program configs from the panel template directory.
+// servicesSetupCommand enables PostgreSQL, Nginx, Fail2Ban and configures UFW.
 func servicesSetupCommand() string {
 	return strings.Join([]string{
-		"systemctl enable --now redis-server 2>/dev/null || true",
-		"systemctl enable --now supervisor 2>/dev/null || true",
-		"systemctl enable --now influxdb 2>/dev/null || true",
+		"systemctl enable --now postgresql 2>/dev/null || true",
+		"systemctl enable --now nginx 2>/dev/null || true",
 		"systemctl enable --now fail2ban 2>/dev/null || true",
-		"ufw --force disable 2>/dev/null || true",
 		"ufw default deny incoming 2>/dev/null || true",
 		"ufw default allow outgoing 2>/dev/null || true",
 		"ufw allow 22/tcp 2>/dev/null || true",
 		"ufw allow 80/tcp 2>/dev/null || true",
 		"ufw allow 443/tcp 2>/dev/null || true",
-		"ufw allow 8080/tcp 2>/dev/null || true",
 		"ufw allow 9443/tcp 2>/dev/null || true",
 		"ufw --force enable 2>/dev/null || true",
-		// Sudoers rules (deployed after panel code is in place)
-		"if [ -f /www/panel/deploy/templates/sudoers.d-sgc-vfs-io ]; then " +
-			"cp /www/panel/deploy/templates/sudoers.d-sgc-vfs-io /etc/sudoers.d/sgc-vfs-io 2>/dev/null; " +
-			"chmod 440 /etc/sudoers.d/sgc-vfs-io 2>/dev/null; " +
-			"fi",
-		"if [ -f /www/panel/deploy/templates/sudoers.d-sgc-console-root ]; then " +
-			"cp /www/panel/deploy/templates/sudoers.d-sgc-console-root /etc/sudoers.d/sgc-console-root 2>/dev/null; " +
-			"chmod 440 /etc/sudoers.d/sgc-console-root 2>/dev/null; " +
-			"fi",
-		// Supervisor program configs
-		"if [ -f /www/panel/deploy/templates/novus-influxd.supervisor.conf ]; then " +
-			"cp /www/panel/deploy/templates/novus-influxd.supervisor.conf /etc/supervisor/conf.d/novus-influxd.conf 2>/dev/null; " +
-			"supervisorctl reread 2>/dev/null || true; " +
-			"supervisorctl update 2>/dev/null || true; " +
-			"fi",
-		// Nginx wildcard template for Loader Studio
-		"if [ -f /www/panel/deploy/templates/loader-wildcard.nginx.conf ]; then " +
-			"mkdir -p /www/wwwlogs 2>/dev/null; " +
-			"echo 'Loader wildcard template present (will be activated by Loader Studio setup)' > /dev/null; " +
-			"fi",
 	}, " && ")
 }
 
-// cronSetupCommand returns a shell one-liner that installs the panel cron jobs
-// from the deployed template, substituting PHP binary and panel directory paths.
-func cronSetupCommand() string {
+// systemdSetupCommand writes and starts the Go novus-id, novus-panel (with
+// LoadCredential=master.sealed), and novus-agent systemd units.
+func systemdSetupCommand() string {
 	return strings.Join([]string{
-		"if [ -f /www/panel/deploy/templates/novus-panel.cron ]; then " +
-			"sed -e 's|{{PHP_BIN}}|/usr/bin/" + phpBin() + "|g' -e 's|{{PANEL_DIR}}|/www/panel|g' -e 's|^\\* \\* \\* \\* \\* www |* * * * * www |' " +
-			"/www/panel/deploy/templates/novus-panel.cron > /etc/cron.d/novus-panel 2>/dev/null; " +
-			"chmod 644 /etc/cron.d/novus-panel 2>/dev/null; " +
-			"systemctl reload cron 2>/dev/null || systemctl reload crond 2>/dev/null || true; " +
-			"fi",
+		"cat << 'EOF' > /etc/systemd/system/novus-id.service\n" + renderGoIDSystemdUnit() + "\nEOF",
+		"cat << 'EOF' > /etc/systemd/system/novus-panel.service\n" + renderGoPanelSystemdUnit() + "\nEOF",
+		"systemctl daemon-reload",
+		"systemctl enable novus-id novus-panel",
+		"systemctl restart novus-id novus-panel",
 	}, " && ")
 }
 
 // detectPlatformProfile reads /etc/os-release and returns the detected OS
-// platform (ubuntu or debian) with its version codename.
+// platform (ubuntu or debian) with its version id.
 func detectPlatformProfile() (platformProfile, error) {
 	file, err := os.Open(osReleasePath)
 	if err != nil {
@@ -233,13 +186,14 @@ func resolveAgentBinaryURL() string {
 	return defaultAgentAMD64URL
 }
 
-// resolvePanelReleaseURL returns the panel release archive URL.
-// It prefers NOVUS_INSTALLER_PANEL_RELEASE_URL and falls back to the
-// public SGC-NOVUS/panel release asset.
+// resolvePanelReleaseURL returns the Go panel release archive URL for the host arch.
 func resolvePanelReleaseURL() string {
 	if value := strings.TrimSpace(os.Getenv(panelReleaseURLEnv)); value != "" {
 		return value
 	}
-
-	return defaultPanelReleaseURL
+	arch := strings.ToLower(runtime.GOARCH)
+	if arch == "arm64" || arch == "aarch64" {
+		return defaultPanelARM64URL
+	}
+	return defaultPanelAMD64URL
 }
