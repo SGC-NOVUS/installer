@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -133,10 +132,7 @@ func canonicalEmailForBootstrap(raw string) string {
 }
 
 func deriveBootstrapAdminNID() string {
-	var b [4]byte
-	_, _ = rand.Read(b[:])
-	n := 1000000 + (binary.BigEndian.Uint32(b[:]) % 8999999)
-	return fmt.Sprintf("NID-%d", n)
+	return "NID-0000000"
 }
 
 func bootstrapAdminSQL(req SetupRequest, adminNID string, passwordHash string) string {
@@ -168,6 +164,7 @@ func bootstrapAdminSQL(req SetupRequest, adminNID string, passwordHash string) s
 				"ON CONFLICT (user_id, role_id) DO NOTHING;",
 			escapeSQLLiteral(email),
 		),
+		"UPDATE nomenclature_counters SET initial_nid_issued = true, current_value = GREATEST(current_value, 1), updated_at = NOW() WHERE counter_key IN ('shared', 'identity.nid');",
 		"COMMIT;",
 	}, "\n")
 }

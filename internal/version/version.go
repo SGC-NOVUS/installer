@@ -7,7 +7,7 @@ package version
 //	-X github.com/sgc-novus/novus-installer/internal/version.GitCommit=$(git rev-parse --short HEAD)
 //	-X github.com/sgc-novus/novus-installer/internal/version.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 var (
-	Version   = "0.2.3-dev"
+	Version   = "0.2.4-dev"
 	GitCommit = "none"
 	BuildDate = "unknown"
 )

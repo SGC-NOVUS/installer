@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+## [0.2.4-dev] - 2026-12-30
+
+### Fixed
+- Always issue canonical `NID-0000000` for the initial bootstrapped administrator (instead of a random NID) and mark `nomenclature_counters` (`shared`, `identity.nid`) `initial_nid_issued = true, current_value >= 1`.
+
 ## [0.2.3-dev] - 2026-12-30
 
 ### Fixed

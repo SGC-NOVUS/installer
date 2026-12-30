@@ -67,11 +67,14 @@ func TestBootstrapAdminAndNodeSQL(t *testing.T) {
 	if got := canonicalEmailForBootstrap("K.Selantiev+test@gmail.com"); got != "kselantiev@gmail.com" {
 		t.Fatalf("canonicalEmail = %q, want kselantiev@gmail.com", got)
 	}
+	if got := deriveBootstrapAdminNID(); got != "NID-0000000" {
+		t.Fatalf("deriveBootstrapAdminNID() = %q, want NID-0000000", got)
+	}
 	adminSQL := bootstrapAdminSQL(SetupRequest{
 		AdminEmail:    "Admin@Example.com",
 		AdminUsername: "admin",
-	}, "NID-1234567", hash)
-	for _, want := range []string{"INSERT INTO users", "global_admin", "admin@example.com", "NID-1234567"} {
+	}, deriveBootstrapAdminNID(), hash)
+	for _, want := range []string{"INSERT INTO users", "global_admin", "admin@example.com", "NID-0000000", "initial_nid_issued = true"} {
 		if !strings.Contains(adminSQL, want) {
 			t.Errorf("admin SQL missing %q", want)
 		}
