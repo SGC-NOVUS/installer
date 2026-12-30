@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+## [0.2.1-dev] - 2026-12-30
+
+### Added
+- Pure-Go internal mTLS CA, agent server certificate (`DNS:localhost,IP:127.0.0.1`), and panel client certificate generation in `/etc/novus/tls/` so `novus-panel --production` passes strict Agent TLS validation on fresh installs.
+- 20-second retry loop in `runSystemHealthCheck()` after starting `novus-panel` and `novus-id`.
+
+### Fixed
+- Added missing `downloadCredentials` handler to `web/dist/app.js` (so the **Скачать TXT** button actually downloads `novus-credentials.txt` with PostgreSQL/admin details).
+- Removed misleading `"purging system packages"` / `"System packages purged."` rollback lines when `hardCleanup()` preserves host packages.
+
 ## [0.2.0-dev] - 2026-12-30
 
 ### Added

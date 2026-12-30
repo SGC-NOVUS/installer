@@ -1778,6 +1778,38 @@ async function bootstrap() {
         }
       };
 
+      const downloadCredentials = () => {
+        const dbLines = form.dbMode === 'external'
+          ? `PostgreSQL Mode: external\n` +
+            `PostgreSQL Host: ${form.dbHost}\n` +
+            `PostgreSQL Port: ${form.dbPort || 5432}\n` +
+            `PostgreSQL User: ${form.dbUser}\n` +
+            `PostgreSQL SSL Mode: ${form.dbSslMode || 'require'}\n` +
+            `PostgreSQL Databases: ${form.dbOsName || 'novus_os'}, ${form.dbIdName || 'novus_id'}, ${form.dbSdName || 'novus_sd'}\n` +
+            `PostgreSQL Password: ${form.dbPanelPassword}\n`
+          : `PostgreSQL Mode: local\n` +
+            `PostgreSQL Admin Password: ${form.dbRootPassword}\n` +
+            `PostgreSQL Panel Password: ${form.dbPanelPassword}\n`;
+        const text = `NOVUS-OS Installation Credentials\n\n` +
+                     `Panel URL: ${panelTargetPreview.value}\n` +
+                     `Admin Email: ${form.adminEmail}\n` +
+                     `Admin Username: ${adminUsername.value}\n` +
+                     `Admin Password: ${form.adminPassword}\n` +
+                     dbLines;
+        const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'novus-credentials.txt';
+        link.rel = 'noopener';
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+        showToast('novus-credentials.txt', 'ok');
+      };
+
       const toggleVisibility = (key) => {
         visibleSecrets[key] = !visibleSecrets[key];
       };
@@ -2328,6 +2360,7 @@ async function bootstrap() {
         suggestSecurityEntranceForIp,
         visibleWizardIndex,
         visibleWizardTimeline,
+        downloadCredentials,
         toggleVisibility,
         wizardStep
       };

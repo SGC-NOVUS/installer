@@ -3,19 +3,26 @@ package orchestrator
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 const hybridMasterKeySealSignature = "NOVUS_HYBRID_AUTO_UNSEAL_V1"
@@ -182,4 +189,153 @@ func generateRSASignerKeyPEM() ([]byte, error) {
 		return nil, fmt.Errorf("id_signer_marshal_failed:%w", err)
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+}
+
+type internalMTLSBundle struct {
+	CACertPEM     []byte
+	CAKeyPEM      []byte
+	AgentCertPEM  []byte
+	AgentKeyPEM   []byte
+	ClientCertPEM []byte
+	ClientKeyPEM  []byte
+}
+
+func generateInternalMTLSBundle() (internalMTLSBundle, error) {
+	now := time.Now().UTC().Add(-5 * time.Minute)
+	serial := func() (*big.Int, error) {
+		return rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
+	}
+	marshalKey := func(k *ecdsa.PrivateKey) ([]byte, error) {
+		der, err := x509.MarshalPKCS8PrivateKey(k)
+		if err != nil {
+			return nil, err
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+	}
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return internalMTLSBundle{}, fmt.Errorf("mtls_ca_key_failed:%w", err)
+	}
+	caSerial, err := serial()
+	if err != nil {
+		return internalMTLSBundle{}, err
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          caSerial,
+		Subject:               pkix.Name{CommonName: "novus-internal-ca"},
+		NotBefore:             now,
+		NotAfter:              now.AddDate(10, 0, 0),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		return internalMTLSBundle{}, fmt.Errorf("mtls_ca_cert_failed:%w", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		return internalMTLSBundle{}, err
+	}
+	caKeyPEM, err := marshalKey(caKey)
+	if err != nil {
+		return internalMTLSBundle{}, err
+	}
+
+	agentKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return internalMTLSBundle{}, fmt.Errorf("mtls_agent_key_failed:%w", err)
+	}
+	agentSerial, err := serial()
+	if err != nil {
+		return internalMTLSBundle{}, err
+	}
+	agentTmpl := &x509.Certificate{
+		SerialNumber: agentSerial,
+		Subject:      pkix.Name{CommonName: "localhost"},
+		NotBefore:    now,
+		NotAfter:     now.AddDate(3, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	agentDER, err := x509.CreateCertificate(rand.Reader, agentTmpl, caCert, &agentKey.PublicKey, caKey)
+	if err != nil {
+		return internalMTLSBundle{}, fmt.Errorf("mtls_agent_cert_failed:%w", err)
+	}
+	agentKeyPEM, err := marshalKey(agentKey)
+	if err != nil {
+		return internalMTLSBundle{}, err
+	}
+
+	clientKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return internalMTLSBundle{}, fmt.Errorf("mtls_client_key_failed:%w", err)
+	}
+	clientSerial, err := serial()
+	if err != nil {
+		return internalMTLSBundle{}, err
+	}
+	clientTmpl := &x509.Certificate{
+		SerialNumber: clientSerial,
+		Subject:      pkix.Name{CommonName: "novus-panel"},
+		NotBefore:    now,
+		NotAfter:     now.AddDate(3, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	clientDER, err := x509.CreateCertificate(rand.Reader, clientTmpl, caCert, &clientKey.PublicKey, caKey)
+	if err != nil {
+		return internalMTLSBundle{}, fmt.Errorf("mtls_client_cert_failed:%w", err)
+	}
+	clientKeyPEM, err := marshalKey(clientKey)
+	if err != nil {
+		return internalMTLSBundle{}, err
+	}
+
+	return internalMTLSBundle{
+		CACertPEM:     pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		CAKeyPEM:      caKeyPEM,
+		AgentCertPEM:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: agentDER}),
+		AgentKeyPEM:   agentKeyPEM,
+		ClientCertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientDER}),
+		ClientKeyPEM:  clientKeyPEM,
+	}, nil
+}
+
+// ensureInternalMTLS writes the internal mTLS CA, agent server cert/key, and
+// panel client cert/key to tlsDir when not already present.
+func ensureInternalMTLS(tlsDir string, novusGID int) error {
+	caPath := filepath.Join(tlsDir, "ca.crt")
+	if _, err := os.Stat(caPath); err == nil {
+		return nil
+	}
+	bundle, err := generateInternalMTLSBundle()
+	if err != nil {
+		return err
+	}
+	if err := ensureOwnedDirectory(tlsDir, 0o750, 0, novusGID); err != nil {
+		return err
+	}
+	files := []struct {
+		name string
+		data []byte
+		perm os.FileMode
+		gid  int
+	}{
+		{"ca.crt", bundle.CACertPEM, 0o644, novusGID},
+		{"ca.key", bundle.CAKeyPEM, 0o600, 0},
+		{"agent.crt", bundle.AgentCertPEM, 0o644, 0},
+		{"agent.key", bundle.AgentKeyPEM, 0o600, 0},
+		{"panel-client.crt", bundle.ClientCertPEM, 0o644, novusGID},
+		{"panel-client.key", bundle.ClientKeyPEM, 0o640, novusGID},
+	}
+	for _, f := range files {
+		if err := writeOwnedFile(filepath.Join(tlsDir, f.name), f.data, f.perm, 0, f.gid); err != nil {
+			return err
+		}
+	}
+	return nil
 }

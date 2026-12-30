@@ -173,6 +173,22 @@ func TestHybridMasterKeySealAndRSASigner(t *testing.T) {
 	if !strings.Contains(string(rsaPEM), "BEGIN PRIVATE KEY") {
 		t.Error("expected PKCS#8 PRIVATE KEY PEM")
 	}
+	bundle, err := generateInternalMTLSBundle()
+	if err != nil {
+		t.Fatalf("generateInternalMTLSBundle failed: %v", err)
+	}
+	for name, pemBytes := range map[string][]byte{
+		"ca.crt":           bundle.CACertPEM,
+		"ca.key":           bundle.CAKeyPEM,
+		"agent.crt":        bundle.AgentCertPEM,
+		"agent.key":        bundle.AgentKeyPEM,
+		"panel-client.crt": bundle.ClientCertPEM,
+		"panel-client.key": bundle.ClientKeyPEM,
+	} {
+		if len(pemBytes) == 0 || !strings.Contains(string(pemBytes), "BEGIN ") {
+			t.Errorf("invalid PEM for %s", name)
+		}
+	}
 }
 
 func TestRenderNginxIdentitySplitVHost(t *testing.T) {

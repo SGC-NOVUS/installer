@@ -417,13 +417,10 @@ func (r *Runner) rollback(ctx context.Context, request SetupRequest, completed [
 		r.writeLine("\x1b[33m[ROLLBACK]\x1b[0m Installer artifacts removed.\r\n")
 	}
 
-	// 3. Hard cleanup: only in dev mode — purge apt packages too.
+	// 3. Hard cleanup: intentionally non-destructive (preserves system packages).
 	if r.devMode {
-		r.writeLine("\x1b[33m[ROLLBACK]\x1b[0m Dev mode: hard cleanup — purging system packages...\r\n")
 		if err := r.hardCleanup(ctx, request); err != nil {
 			r.writeLine(fmt.Sprintf("\x1b[31m[HARD CLEANUP FAILED]\x1b[0m %s\r\n", err.Error()))
-		} else {
-			r.writeLine("\x1b[33m[ROLLBACK]\x1b[0m System packages purged.\r\n")
 		}
 	}
 
@@ -1358,6 +1355,11 @@ func (r *Runner) generatePanelEnvironment(ctx context.Context, req SetupRequest,
 			}
 		}
 
+		// Generate internal mTLS CA + agent server cert + panel client cert required by novus-panel --production.
+		if err := ensureInternalMTLS("/etc/novus/tls", novusGID); err != nil {
+			return fmt.Errorf("internal_mtls_generate_failed:%w", err)
+		}
+
 		// Generate node KEK (32 random bytes, base64) if not already present.
 		if _, statErr := os.Stat(panelNodeKEKPath); errors.Is(statErr, os.ErrNotExist) {
 			kek := make([]byte, 32)
@@ -1714,37 +1716,44 @@ func (r *Runner) runSystemHealthCheck(ctx context.Context, domain string) error 
 	description := fmt.Sprintf("http GET %s with Host: %s", localHealthCheckURL, domain)
 
 	return r.runLocalAction(ctx, description, func() error {
-		// IMPORTANT: we must allow redirects and skip TLS verification because
-		// Nginx might redirect HTTP to HTTPS, and hitting the actual PHP endpoint
-		// is REQUIRED to trigger the panel's first-time schema migrations.
 		client := &http.Client{
-			Timeout: 45 * time.Second, // Allow plenty of time for DB schema migrations
+			Timeout: 5 * time.Second,
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 			},
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, localHealthCheckURL, nil)
-		if err != nil {
-			return fmt.Errorf("health_check_request_build_failed:%w", err)
-		}
-		req.Host = domain
-
-		resp, err := client.Do(req)
-		if err != nil {
-			if isTimeoutError(err) {
-				return fmt.Errorf("health_check_timeout:%w", err)
+		// Retry up to 20s so newly started novus-panel has time to connect to PG and bind :18087.
+		var lastErr error
+		for attempt := 0; attempt < 20; attempt++ {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			return fmt.Errorf("health_check_request_failed:%w", err)
-		}
-		defer resp.Body.Close()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, localHealthCheckURL, nil)
+			if err != nil {
+				return fmt.Errorf("health_check_request_build_failed:%w", err)
+			}
+			req.Host = domain
 
-		switch resp.StatusCode {
-		case http.StatusBadGateway, http.StatusGatewayTimeout:
-			return fmt.Errorf("health_check_failed:status_%d", resp.StatusCode)
-		default:
-			return nil
+			resp, err := client.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+				switch resp.StatusCode {
+				case http.StatusBadGateway, http.StatusGatewayTimeout, http.StatusServiceUnavailable:
+					lastErr = fmt.Errorf("health_check_failed:status_%d", resp.StatusCode)
+				default:
+					return nil
+				}
+			} else if isTimeoutError(err) {
+				lastErr = fmt.Errorf("health_check_timeout:%w", err)
+			} else {
+				lastErr = fmt.Errorf("health_check_request_failed:%w", err)
+			}
+			if sleepErr := sleepContext(ctx, time.Second); sleepErr != nil {
+				return lastErr
+			}
 		}
+		return lastErr
 	})
 }
 
@@ -2088,6 +2097,11 @@ func renderPanelEnvironment(req SetupRequest, appURL string, _ string, _ string,
 		"NOVUS_NODE_SECRET_KEK_FILE=" + quoteEnvValue(panelNodeKEKPath),
 		"NOVUS_PANEL_UUID=" + quoteEnvValue(panelUUID),
 		"NOVUS_AGENT_SHARED_SECRET=" + quoteEnvValue(hex.EncodeToString(agentSecretBytes)),
+		"NOVUS_AGENT_GRPC_ENDPOINT=127.0.0.1:9443",
+		"NOVUS_AGENT_TLS_SERVER_NAME=localhost",
+		"NOVUS_AGENT_TLS_CA=/etc/novus/tls/ca.crt",
+		"NOVUS_PANEL_TLS_CERT=/etc/novus/tls/panel-client.crt",
+		"NOVUS_PANEL_TLS_KEY=/etc/novus/tls/panel-client.key",
 		"NOVUS_PANEL_JWT_SECRET=" + quoteEnvValue(hex.EncodeToString(jwtBytes)),
 		"NOVUS_PTY_TICKET_SECRET=" + quoteEnvValue(hex.EncodeToString(ptyBytes)),
 		"NOVUS_LICENSE_ENFORCEMENT=off",
@@ -2126,8 +2140,28 @@ func renderGoIDEnvironmentWithDB(req SetupRequest, domain string) string {
 }
 
 func renderGoAgentEnvironment(panelURL string) string {
+	stateKey := make([]byte, 32)
+	_, _ = rand.Read(stateKey)
+	sharedSecret := ""
+	if raw, err := os.ReadFile(panelSecretsEnvPath); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(line, "NOVUS_AGENT_SHARED_SECRET=") {
+				sharedSecret = strings.Trim(strings.TrimPrefix(line, "NOVUS_AGENT_SHARED_SECRET="), "\"'")
+				break
+			}
+		}
+	}
 	return strings.Join([]string{
+		"NOVUS_AGENT_GRPC_LISTEN=127.0.0.1:9443",
+		"NOVUS_AGENT_TLS_CERT=/etc/novus/tls/agent.crt",
+		"NOVUS_AGENT_TLS_KEY=/etc/novus/tls/agent.key",
+		"NOVUS_AGENT_TLS_AUTOGEN_DIR=/etc/novus/tls",
+		"NOVUS_AGENT_GRPC_CLIENT_CA=/etc/novus/tls/ca.crt",
+		"NOVUS_AGENT_DOCKER_SOCKET=/var/run/docker.sock",
+		"NOVUS_AGENT_STATE_FILE=/etc/novus/agent.yaml",
+		"NOVUS_AGENT_STATE_ENCRYPTION_KEY=" + hex.EncodeToString(stateKey),
 		"NOVUS_AGENT_PANEL_URL=" + quoteEnvValue(panelURL),
+		"NOVUS_AGENT_SHARED_SECRET=" + quoteEnvValue(sharedSecret),
 		"NOVUS_AGENT_RESOURCE_PROFILE=\"standard\"",
 		"NOVUS_AGENT_VFS_POLICY_MODE=\"scoped_runtime\"",
 	}, "\n") + "\n"
