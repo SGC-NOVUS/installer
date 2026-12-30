@@ -980,12 +980,46 @@ func (r *Runner) buildInstallSteps(request SetupRequest, domain string, platform
 				scheme = "http://"
 			}
 			fullURL := scheme + domain
-			if err := runner.runLocalAction(ctx, "write novus-agent.env and systemd unit", func() error {
-				envBody := renderGoAgentEnvironment(fullURL)
+			var agentUUID string
+			if err := runner.runLocalAction(ctx, "pair local agent, write novus-agent.env and agent.yaml", func() error {
+				panelUUID := readEnvKeyFromFile(panelSecretsEnvPath, "NOVUS_PANEL_UUID")
+				sharedSecret := readEnvKeyFromFile(panelSecretsEnvPath, "NOVUS_AGENT_SHARED_SECRET")
+				if panelUUID == "" || sharedSecret == "" {
+					return fmt.Errorf("agent_bootstrap_missing_panel_binding")
+				}
+				agentUUID = newUUIDv7()
+				stateKeyBytes := make([]byte, 32)
+				_, _ = rand.Read(stateKeyBytes)
+				stateKey := hex.EncodeToString(stateKeyBytes)
+
+				agentStateYAML, err := encodeAgentStateYAML(agentUUID, panelUUID, sharedSecret, stateKey)
+				if err != nil {
+					return err
+				}
 				if err := ensureOwnedDirectory(manifestDir, 0o755, 0, 0); err != nil {
 					return err
 				}
-				return writeOwnedFile("/etc/novus/novus-agent.env", []byte(envBody), 0o600, 0, 0)
+				if err := writeOwnedFile("/etc/novus/agent.yaml", agentStateYAML, 0o600, 0, 0); err != nil {
+					return err
+				}
+				envBody := strings.Join([]string{
+					"NOVUS_AGENT_GRPC_LISTEN=127.0.0.1:9443",
+					"NOVUS_AGENT_TLS_CERT=/etc/novus/tls/agent.crt",
+					"NOVUS_AGENT_TLS_KEY=/etc/novus/tls/agent.key",
+					"NOVUS_AGENT_TLS_AUTOGEN_DIR=/etc/novus/tls",
+					"NOVUS_AGENT_GRPC_CLIENT_CA=/etc/novus/tls/ca.crt",
+					"NOVUS_AGENT_DOCKER_SOCKET=/var/run/docker.sock",
+					"NOVUS_AGENT_STATE_FILE=/etc/novus/agent.yaml",
+					"NOVUS_AGENT_STATE_ENCRYPTION_KEY=" + stateKey,
+					"NOVUS_AGENT_PANEL_URL=" + quoteEnvValue(fullURL),
+					"NOVUS_AGENT_SHARED_SECRET=" + quoteEnvValue(sharedSecret),
+					"NOVUS_AGENT_RESOURCE_PROFILE=\"standard\"",
+					"NOVUS_AGENT_VFS_POLICY_MODE=\"scoped_runtime\"",
+				}, "\n") + "\n"
+				if err := writeOwnedFile("/etc/novus/novus-agent.env", []byte(envBody), 0o600, 0, 0); err != nil {
+					return err
+				}
+				return upsertEnvLine(panelSecretsEnvPath, "NOVUS_LOCAL_AGENT_ID", agentUUID)
 			}); err != nil {
 				return err
 			}
@@ -1009,11 +1043,59 @@ func (r *Runner) buildInstallSteps(request SetupRequest, domain string, platform
 				renderAgentResourceProfileDropIn("performance"),
 				1,
 			)
-
-			return runner.runPTYCommand(
+			if err := runner.runPTYCommand(
 				ctx,
 				"cat << 'EOF' > /etc/systemd/system/novus-agent.service\n"+serviceScript+"\nEOF\n"+applyProfileCommand+"\nsystemctl daemon-reload && systemctl enable --now novus-agent",
-			)
+			); err != nil {
+				return err
+			}
+
+			if !runner.dryRun {
+				osDB, _, _ := req.effectiveDBNames()
+				hostname, _ := os.Hostname()
+				publicIP := detectExternalIPForNode()
+				sharedSecret := readEnvKeyFromFile(panelSecretsEnvPath, "NOVUS_AGENT_SHARED_SECRET")
+				nodeSQL := bootstrapLocalNodeSQL(agentUUID, hostname, publicIP, sharedSecret)
+				var nodeCmd string
+				if req.effectiveDBMode() == "external" {
+					nodeCmd = fmt.Sprintf("psql -v ON_ERROR_STOP=1 --dbname=%s -c %s", shellQuote(buildPostgresDSN(req, osDB)), shellQuote(nodeSQL))
+				} else {
+					nodeCmd = fmt.Sprintf("sudo -u postgres psql -v ON_ERROR_STOP=1 -d %s -c %s", shellQuote(osDB), shellQuote(nodeSQL))
+				}
+				if err := runner.runPTYCommand(ctx, nodeCmd); err != nil {
+					return err
+				}
+				sealCmd := "sudo -u novus bash -c 'set -a; source " + panelSecretsEnvPath + "; set +a; /usr/local/bin/novus-panel seal-node-grpc-secrets --apply && /usr/local/bin/novus-panel seed-ref-options || true'"
+				if err := runner.runPTYCommand(ctx, sealCmd); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+
+	steps = append(steps, Step{
+		Name: "Создание администратора NOVUS-ID",
+		Run: func(ctx context.Context, req SetupRequest, runner *Runner) error {
+			if runner.dryRun {
+				return runner.runLocalAction(ctx, "seed initial system_admin user in novus_id", func() error { return nil })
+			}
+			passwordHash, err := hashAdminPassword(req.AdminPassword)
+			if err != nil {
+				return err
+			}
+			_, idDB, _ := req.effectiveDBNames()
+			adminSQL := bootstrapAdminSQL(req, deriveBootstrapAdminNID(), passwordHash)
+			var cmd string
+			if req.effectiveDBMode() == "external" {
+				cmd = fmt.Sprintf("psql -v ON_ERROR_STOP=1 --dbname=%s -c %s", shellQuote(buildPostgresDSN(req, idDB)), shellQuote(adminSQL))
+			} else {
+				cmd = fmt.Sprintf("sudo -u postgres psql -v ON_ERROR_STOP=1 -d %s -c %s", shellQuote(idDB), shellQuote(adminSQL))
+			}
+			if err := runner.runPTYCommand(ctx, cmd); err != nil {
+				return err
+			}
+			return runner.runPTYCommand(ctx, "systemctl restart novus-panel")
 		},
 	})
 
@@ -2076,15 +2158,10 @@ func renderPanelEnvironment(req SetupRequest, appURL string, _ string, _ string,
 	jwtBytes := make([]byte, 32)
 	ptyBytes := make([]byte, 32)
 	agentSecretBytes := make([]byte, 32)
-	uuidBytes := make([]byte, 16)
 	_, _ = rand.Read(jwtBytes)
 	_, _ = rand.Read(ptyBytes)
 	_, _ = rand.Read(agentSecretBytes)
-	_, _ = rand.Read(uuidBytes)
-	// RFC 4122 version 4 UUID required by novus-panel --production.
-	uuidBytes[6] = (uuidBytes[6] & 0x0f) | 0x40
-	uuidBytes[8] = (uuidBytes[8] & 0x3f) | 0x80
-	panelUUID := fmt.Sprintf("%x-%x-%x-%x-%x", uuidBytes[0:4], uuidBytes[4:6], uuidBytes[6:8], uuidBytes[8:10], uuidBytes[10:16])
+	panelUUID := newUUIDv7()
 	osDB, idDB, _ := req.effectiveDBNames()
 
 	lines := []string{

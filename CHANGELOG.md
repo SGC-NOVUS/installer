@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+## [0.2.2-dev] - 2026-12-30
+
+### Added
+- Automated initial `system_admin` user creation in `novus_id` (`users` + `user_roles`, bcrypt password hash, Gmail canonical email) using the exact credentials entered in the wizard.
+- Automated local `novus-agent` pairing: writes pre-paired encrypted `/etc/novus/agent.yaml` (AES-256-GCM envelope matching `agentstate.Store`), inserts the local `panel_nodes` record with matching `node_uuid = node_agent_id = agent_uuid`, seals `grpc_master_secret_envelope` via `novus-panel seal-node-grpc-secrets --apply`, runs `seed-ref-options`, sets `NOVUS_LOCAL_AGENT_ID`, and restarts `novus-panel`.
+- Switched generated `NOVUS_PANEL_UUID` to RFC 9562 UUIDv7 to satisfy `agentstate.ValidateUUIDv7`.
+
 ## [0.2.1-dev] - 2026-12-30
 
 ### Added
