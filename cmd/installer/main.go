@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -199,11 +200,31 @@ func printBanner(listenAddr string, result *preflight.Result, token string, dryR
 }
 
 func detectHostHint() string {
+	// Prefer the external public IP so cloud VMs (Azure, AWS, GCP) don't print
+	// an unreachable private RFC1918 address in the installer URL banner.
+	client := &http.Client{Timeout: 2 * time.Second}
+	for _, endpoint := range []string{"https://api.ipify.org", "https://ifconfig.me/ip"} {
+		resp, err := client.Get(endpoint)
+		if err != nil {
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64))
+		_ = resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK {
+			continue
+		}
+		candidate := strings.TrimSpace(string(body))
+		if ip := net.ParseIP(candidate); ip != nil && ip.To4() != nil && !ip.IsPrivate() {
+			return ip.String()
+		}
+	}
+
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		return "127.0.0.1"
 	}
 
+	var fallback string
 	for _, iface := range interfaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
@@ -224,9 +245,16 @@ func detectHostHint() string {
 			if ip == nil || !ip.IsGlobalUnicast() {
 				continue
 			}
-
-			return ip.String()
+			if !ip.IsPrivate() {
+				return ip.String()
+			}
+			if fallback == "" {
+				fallback = ip.String()
+			}
 		}
+	}
+	if fallback != "" {
+		return fallback
 	}
 
 	return "127.0.0.1"

@@ -114,6 +114,34 @@ func (s *Server) protectedFileServer(distFS fs.FS) http.Handler {
 			})
 		}
 
+		// Inject the matched client language into index.html and set
+		// Content-Language so Chrome does not mis-trigger Google Translate
+		// (e.g. translating Russian UI from "English" to Russian).
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			indexBytes, err := fs.ReadFile(distFS, "index.html")
+			if err == nil {
+				lang := matchPreferredLocale(r)
+				html := strings.Replace(
+					string(indexBytes),
+					`<html lang="en" class="h-full dark">`,
+					fmt.Sprintf(`<html lang="%s" translate="no" class="h-full dark notranslate">`, lang),
+					1,
+				)
+				html = strings.Replace(
+					html,
+					`<meta http-equiv="content-language" content="en">`,
+					fmt.Sprintf(`<meta http-equiv="content-language" content="%s">`, lang),
+					1,
+				)
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Content-Language", lang)
+				w.Header().Set("Vary", "Accept-Language")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(html))
+				return
+			}
+		}
+
 		fileServer.ServeHTTP(w, r)
 	})
 }

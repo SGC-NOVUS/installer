@@ -3,6 +3,8 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="google" content="notranslate">
+    <meta http-equiv="content-language" content="en">
     <title>NOVUS-OS Installer</title>
     <meta name="color-scheme" content="light dark">
     <link rel="preload" as="image" href="/assets/novus-logo-320.webp" type="image/webp">
@@ -3501,14 +3503,20 @@
                       <div class="form-stack gap-6">
                         <div class="surface-card">
                           <label class="field-label">{{ t('wizard.database.modeLabel') }}</label>
-                          <div class="mode-grid">
-                            <button type="button" :class="['mode-card', { 'is-active': form.dbMode === 'local' }]" @click="form.dbMode = 'local'">
-                              <span class="mode-label">{{ t('wizard.database.modeLocal') }}</span>
-                              <span class="mode-copy">{{ t('wizard.database.modeLocalHint') }}</span>
+                          <div class="choice-grid choice-grid--2" style="margin-top: 0.75rem;">
+                            <button type="button" :class="['choice-card', { 'is-active': form.dbMode === 'local' }]" @click="form.dbMode = 'local'">
+                              <div class="choice-card-head">
+                                <div class="choice-card-title">{{ t('wizard.database.modeLocal') }}</div>
+                                <span class="pill pill--accent">{{ t('common.recommended') }}</span>
+                              </div>
+                              <div class="choice-card-copy">{{ t('wizard.database.modeLocalHint') }}</div>
                             </button>
-                            <button type="button" :class="['mode-card', { 'is-active': form.dbMode === 'external' }]" @click="form.dbMode = 'external'">
-                              <span class="mode-label">{{ t('wizard.database.modeExternal') }}</span>
-                              <span class="mode-copy">{{ t('wizard.database.modeExternalHint') }}</span>
+                            <button type="button" :class="['choice-card', { 'is-active': form.dbMode === 'external' }]" @click="form.dbMode = 'external'">
+                              <div class="choice-card-head">
+                                <div class="choice-card-title">{{ t('wizard.database.modeExternal') }}</div>
+                                <span class="pill">Azure</span>
+                              </div>
+                              <div class="choice-card-copy">{{ t('wizard.database.modeExternalHint') }}</div>
                             </button>
                           </div>
                         </div>

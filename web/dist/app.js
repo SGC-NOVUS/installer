@@ -759,10 +759,44 @@ const integrationCatalog = [
   }
 ];
 
+function syncDocumentLocale(lang) {
+  const safeLang = SUPPORTED_LOCALES.includes(lang) ? lang : DEFAULT_LOCALE;
+  document.documentElement.lang = safeLang;
+  document.documentElement.setAttribute('translate', 'no');
+  const metaLang = document.querySelector('meta[http-equiv="content-language"]');
+  if (metaLang) {
+    metaLang.setAttribute('content', safeLang);
+  }
+  try {
+    document.cookie = 'novus_installer_lang=' + encodeURIComponent(safeLang) + '; Path=/; Max-Age=86400; SameSite=Strict';
+  } catch (_) {
+    // Ignore cookie write failures in restricted contexts.
+  }
+}
+
 function detectBrowserLocale() {
-  const preferred = (navigator.languages && navigator.languages[0]) || navigator.language || DEFAULT_LOCALE;
-  const normalized = String(preferred).trim().toLowerCase();
-  return normalized.startsWith('ru') ? 'ru' : 'en';
+  try {
+    const saved = String(localStorage.getItem('novus_installer_locale') || '').trim().toLowerCase();
+    if (SUPPORTED_LOCALES.includes(saved)) {
+      return saved;
+    }
+  } catch (_) {
+    // Ignore storage errors.
+  }
+  const serverLang = String(document.documentElement.lang || '').trim().toLowerCase();
+  const candidates = Array.isArray(navigator.languages) && navigator.languages.length > 0
+    ? navigator.languages
+    : [navigator.language || serverLang || DEFAULT_LOCALE];
+  for (const item of candidates) {
+    const base = String(item || '').trim().toLowerCase().split(/[-_]/)[0];
+    if (SUPPORTED_LOCALES.includes(base)) {
+      return base;
+    }
+  }
+  if (SUPPORTED_LOCALES.includes(serverLang)) {
+    return serverLang;
+  }
+  return DEFAULT_LOCALE;
 }
 
 async function loadLocaleBundle(lang) {
@@ -1073,7 +1107,7 @@ async function bootstrap() {
     messages
   });
 
-  document.documentElement.lang = initialLocale;
+  syncDocumentLocale(initialLocale);
 
   createApp({
     setup() {
@@ -1716,7 +1750,12 @@ async function bootstrap() {
         }
 
         locale.value = nextLocale;
-        document.documentElement.lang = nextLocale;
+        syncDocumentLocale(nextLocale);
+        try {
+          localStorage.setItem('novus_installer_locale', nextLocale);
+        } catch (_) {
+          // Ignore storage errors.
+        }
       };
 
       const copyToClipboard = async (text) => {
