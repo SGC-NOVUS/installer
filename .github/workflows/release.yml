@@ -15,10 +15,10 @@ on:
       - "v*"
 
 permissions:
-  contents: read
+  contents: write
 
 env:
-  PUBLIC_RELEASE_REPO: SGC-NOVUS/panel
+  PUBLIC_RELEASE_REPO: SGC-NOVUS/installer
 
 jobs:
   publish:
@@ -111,7 +111,7 @@ jobs:
 
             ### Быстрый старт
             ```bash
-            curl -fL "https://github.com/SGC-NOVUS/panel/releases/download/${{ steps.meta.outputs.release_tag }}/novus-installer-linux-amd64" -o novus-installer
+            curl -fL "https://github.com/SGC-NOVUS/installer/releases/download/${{ steps.meta.outputs.release_tag }}/novus-installer-linux-amd64" -o novus-installer
             chmod +x novus-installer
             sudo ./novus-installer
             ```
