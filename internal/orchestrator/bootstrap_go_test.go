@@ -71,7 +71,7 @@ func TestBootstrapAdminAndNodeSQL(t *testing.T) {
 		AdminEmail:    "Admin@Example.com",
 		AdminUsername: "admin",
 	}, "NID-1234567", hash)
-	for _, want := range []string{"INSERT INTO users", "system_admin", "admin@example.com", "NID-1234567"} {
+	for _, want := range []string{"INSERT INTO users", "global_admin", "admin@example.com", "NID-1234567"} {
 		if !strings.Contains(adminSQL, want) {
 			t.Errorf("admin SQL missing %q", want)
 		}

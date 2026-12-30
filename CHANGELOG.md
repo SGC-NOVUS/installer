@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+## [0.2.3-dev] - 2026-12-30
+
+### Fixed
+- Assign `global_admin` (instead of `system_admin`) to the initial bootstrapped account because `system_admin` strictly requires a pre-enrolled WebAuthn Passkey (`identity_mfa_unavailable`) before first login.
+
 ## [0.2.2-dev] - 2026-12-30
 
 ### Added

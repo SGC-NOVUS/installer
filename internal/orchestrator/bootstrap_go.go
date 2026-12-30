@@ -164,7 +164,7 @@ func bootstrapAdminSQL(req SetupRequest, adminNID string, passwordHash string) s
 		),
 		fmt.Sprintf(
 			"INSERT INTO user_roles (user_id, role_id, assigned_at) "+
-				"SELECT nid_id, 'system_admin', NOW() FROM users WHERE lower(email) = '%s' "+
+				"SELECT nid_id, 'global_admin', NOW() FROM users WHERE lower(email) = '%s' "+
 				"ON CONFLICT (user_id, role_id) DO NOTHING;",
 			escapeSQLLiteral(email),
 		),
