@@ -439,7 +439,9 @@
     "finished": "Installation completed",
     "target": "Target",
     "admin": "Admin",
-    "streamReady": "Waiting for PTY live stream..."
+    "streamReady": "Waiting for PTY live stream...",
+    "credentialsSaved": "Credentials generated! Save them:",
+    "downloadTxt": "Download TXT"
   },
   "success": {
     "eyebrow": "Installation Complete",

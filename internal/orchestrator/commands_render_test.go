@@ -213,6 +213,12 @@ func TestRenderGoSystemdAndEnv(t *testing.T) {
 	if !strings.Contains(setup, "novus-id.service") || !strings.Contains(setup, "novus-panel.service") {
 		t.Error("systemdSetupCommand should install both Go units")
 	}
+	if strings.Contains(setup, "EOF &&") {
+		t.Errorf("systemdSetupCommand must separate heredocs with newlines, not &&:\n%s", setup)
+	}
+	if !strings.Contains(setup, "\nEOF\ncat << 'EOF'") {
+		t.Errorf("systemdSetupCommand heredoc terminator broken:\n%s", setup)
+	}
 }
 
 func TestRenderNginxVHost(t *testing.T) {

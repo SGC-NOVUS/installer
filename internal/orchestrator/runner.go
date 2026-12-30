@@ -430,28 +430,37 @@ func (r *Runner) rollback(ctx context.Context, request SetupRequest, completed [
 	r.audit.Log(InstallAuditEvent{Event: "rollback_complete"})
 }
 
-// softCleanup removes installer-created files and databases but preserves
-// system packages (nginx, mariadb, php, etc.). Safe for production use.
-func (r *Runner) softCleanup(ctx context.Context, req SetupRequest) error {
+// softCleanup removes ONLY installer-created NOVUS-OS artifacts and preserves
+// shared host directories (/etc/novus/certs, /etc/novus/ssl, unrelated secrets)
+// as well as system services (nginx, postgresql, certbot, fail2ban).
+func (r *Runner) softCleanup(ctx context.Context, _ SetupRequest) error {
 	if r.dryRun {
-		r.writeLine("[DRY-RUN] Would remove all NOVUS-OS artifacts.\r\n")
+		r.writeLine("[DRY-RUN] Would remove installer-owned NOVUS-OS artifacts.\r\n")
 		return nil
 	}
 
-	// Stop Go services first.
-	for _, svc := range []string{"novus-panel", "novus-id", "novus-agent", "nginx"} {
+	// Stop ONLY panel/id/agent — never stop shared nginx or postgresql.
+	for _, svc := range []string{"novus-panel", "novus-id", "novus-agent"} {
 		_ = r.runPTYCommand(ctx, "systemctl stop "+svc+" 2>/dev/null || true")
 	}
 
-	// Wipe NOVUS-OS artifacts only.
+	// Remove ONLY installer-owned paths (never wipe all of /etc/novus, /etc/novus/secrets, /etc/novus/ssl, or /etc/novus/certs).
 	for _, path := range []string{
 		panelInstallRoot,
 		goDeployRoot,
-		panelSecretsDir,
-		manifestDir,
-		sslAssetDir,
-		nginxSitePath,
+		"/etc/novus/panel-go",
+		"/etc/novus/id-go",
+		panelSecretsEnvPath,
+		idSecretsEnvPath,
+		masterSealedPath,
+		pendingMasterKeyPath,
+		moduleRegistryPublicKeysPath,
+		cloudflareSharedSecret,
+		"/etc/novus/novus-agent.env",
+		"/etc/novus/agent.yaml",
+		manifestPath,
 		nginxSiteEnabledPath,
+		nginxSitePath,
 		panelArchivePath,
 		agentDownloadPath,
 	} {
@@ -460,44 +469,27 @@ func (r *Runner) softCleanup(ctx context.Context, req SetupRequest) error {
 		}
 	}
 
-	// Drop NOVUS PostgreSQL databases & roles (if PostgreSQL is running).
-	dropSQL := fmt.Sprintf(
-		"DROP DATABASE IF EXISTS %s; DROP DATABASE IF EXISTS %s; DROP DATABASE IF EXISTS %s; DROP ROLE IF EXISTS %s; DROP ROLE IF EXISTS %s;",
-		defaultOSDBName, defaultIDDBName, defaultSDDBName,
-		defaultSystemDBUser, defaultIdentityDBUser,
-	)
-	_ = r.runPTYCommand(ctx, "sudo -u postgres psql -c "+shellQuote(dropSQL)+" 2>/dev/null || true")
-
 	// Remove Go binaries and systemd units.
 	for _, p := range []string{
 		"/usr/local/bin/novus-panel",
 		"/usr/local/bin/novus-id",
 		"/usr/local/bin/novus-agent",
-		"/usr/local/bin/novus-installer",
-		"/usr/local/bin/sgc-agent",
 		"/etc/systemd/system/novus-panel.service",
 		"/etc/systemd/system/novus-id.service",
 		"/etc/systemd/system/novus-agent.service",
-		"/etc/systemd/system/sgc-agent.service",
 	} {
 		_ = os.Remove(p)
 	}
 	_ = r.runPTYCommand(ctx, "systemctl daemon-reload 2>/dev/null || true")
+	_ = r.runPTYCommand(ctx, "nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true")
 
 	return nil
 }
 
-// hardCleanup purges system packages installed by the installer.
-// ONLY called in dev mode — never in production.
-func (r *Runner) hardCleanup(ctx context.Context, _ SetupRequest) error {
-	if r.dryRun {
-		r.writeLine("[DRY-RUN] Would purge system packages (hard).\r\n")
-		return nil
-	}
-
-	_ = r.runPTYCommand(ctx, "DEBIAN_FRONTEND=noninteractive apt-get purge -y nginx postgresql postgresql-client fail2ban certbot python3-certbot-nginx python3-certbot-dns-cloudflare 2>/dev/null || true")
-	_ = r.runPTYCommand(ctx, "DEBIAN_FRONTEND=noninteractive apt-get autoremove -y 2>/dev/null || true")
-
+// hardCleanup intentionally NEVER purges system packages (nginx, postgresql,
+// certbot, fail2ban) so rollback cannot break co-hosted sites or databases.
+func (r *Runner) hardCleanup(_ context.Context, _ SetupRequest) error {
+	r.writeLine("[ROLLBACK] Preserving system packages (nginx, postgresql, certbot, fail2ban) for host safety.\r\n")
 	return nil
 }
 
@@ -1305,7 +1297,7 @@ func (r *Runner) generatePanelEnvironment(ctx context.Context, req SetupRequest,
 	appURL := buildFinishURL(domain, req.effectiveSSLMode())
 	panelEnvContents := renderPanelEnvironment(req, appURL, "", masterKey, sharedSecret)
 	idEnvContents := renderGoIDEnvironmentWithDB(req, domain)
-	description := "generate Go panel/id env, master.sealed, node.kek, and ECDSA signing key"
+	description := "generate Go panel/id env, master.sealed, node.kek, and RSA-2048 signing key"
 
 	return r.runLocalAction(ctx, description, func() error {
 		novusUID, novusGID, err := lookupUserIDs("novus")

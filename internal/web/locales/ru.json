@@ -439,7 +439,9 @@
     "finished": "Установка завершена",
     "target": "Цель",
     "admin": "Администратор",
-    "streamReady": "Ожидание PTY live stream..."
+    "streamReady": "Ожидание PTY live stream...",
+    "credentialsSaved": "Данные сгенерированы! Сохраните их:",
+    "downloadTxt": "Скачать TXT"
   },
   "success": {
     "eyebrow": "Установка завершена",

@@ -52,9 +52,16 @@ func stackInstallCommandForDB(dbMode string) string {
 	return strings.Join([]string{
 		"apt-get update -qq",
 		"DEBIAN_FRONTEND=noninteractive apt-get install -y " +
-			"nginx " + pgPackages + " fail2ban ufw " +
+			"nginx fail2ban ufw " +
 			"certbot python3-certbot-nginx python3-certbot-dns-cloudflare " +
 			"curl wget git tar gzip jq openssl ca-certificates gnupg openssh-server",
+		func() string {
+			if strings.EqualFold(strings.TrimSpace(dbMode), "external") {
+				return "DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql-client"
+			}
+			// Do not pull postgresql-19 from PGDG when a PostgreSQL cluster (e.g. PG 18) is already installed.
+			return "if pg_lsclusters -h 2>/dev/null | grep -q .; then DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql-client; else DEBIAN_FRONTEND=noninteractive apt-get install -y " + pgPackages + "; fi"
+		}(),
 		"id -u novus >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin novus",
 		"id -u novus_id >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin novus_id",
 		enableServices,
@@ -161,15 +168,20 @@ func servicesSetupCommand() string {
 }
 
 // systemdSetupCommand writes and starts the Go novus-id, novus-panel (with
-// LoadCredential=master.sealed), and novus-agent systemd units.
+// LoadCredential=master.sealed) systemd units. Uses newlines between heredocs
+// so bash recognizes each EOF terminator reliably.
 func systemdSetupCommand() string {
 	return strings.Join([]string{
-		"cat << 'EOF' > /etc/systemd/system/novus-id.service\n" + renderGoIDSystemdUnit() + "\nEOF",
-		"cat << 'EOF' > /etc/systemd/system/novus-panel.service\n" + renderGoPanelSystemdUnit() + "\nEOF",
+		"cat << 'EOF' > /etc/systemd/system/novus-id.service",
+		renderGoIDSystemdUnit(),
+		"EOF",
+		"cat << 'EOF' > /etc/systemd/system/novus-panel.service",
+		renderGoPanelSystemdUnit(),
+		"EOF",
 		"systemctl daemon-reload",
 		"systemctl enable novus-id novus-panel",
 		"systemctl restart novus-id novus-panel",
-	}, " && ")
+	}, "\n")
 }
 
 // detectPlatformProfile reads /etc/os-release and returns the detected OS
