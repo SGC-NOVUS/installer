@@ -1129,6 +1129,14 @@ async function bootstrap() {
         adminUsername: '',
         adminPassword: '',
         adminPasswordConfirm: '',
+        dbMode: 'local',
+        dbHost: '',
+        dbPort: 5432,
+        dbUser: '',
+        dbSslMode: 'require',
+        dbOsName: 'novus_os',
+        dbIdName: 'novus_id',
+        dbSdName: 'novus_sd',
         dbRootPassword: '',
         dbPanelPassword: '',
         githubPat: '',
@@ -1403,6 +1411,13 @@ async function bootstrap() {
             && adminPasswordMatches.value;
         }
         if (wizardStep.value === 4) {
+          if (form.dbMode === 'external') {
+            return String(form.dbHost || '').trim().length > 0
+              && String(form.dbUser || '').trim().length > 0
+              && Number(form.dbPort || 5432) >= 1
+              && Number(form.dbPort || 5432) <= 65535
+              && isStrongPassword(form.dbPanelPassword);
+          }
           return isStrongPassword(form.dbRootPassword) && isStrongPassword(form.dbPanelPassword);
         }
         if (wizardStep.value === 5) {
@@ -2033,6 +2048,14 @@ async function bootstrap() {
           AdminPassword: form.adminPassword,
           DBRootPassword: form.dbRootPassword,
           DBPanelPassword: form.dbPanelPassword,
+          DBMode: form.dbMode || 'local',
+          DBHost: String(form.dbHost || '').trim(),
+          DBPort: sanitizeOptionalNumber(form.dbPort) || 5432,
+          DBUser: String(form.dbUser || '').trim(),
+          DBSSLMode: form.dbSslMode || 'require',
+          DBOSName: String(form.dbOsName || '').trim() || 'novus_os',
+          DBIDName: String(form.dbIdName || '').trim() || 'novus_id',
+          DBSDName: String(form.dbSdName || '').trim() || 'novus_sd',
           GitHubPAT: String(form.githubPat || '').trim() || (typeof NOVUS_INSTALLER_GITHUB_PAT !== 'undefined' ? String(NOVUS_INSTALLER_GITHUB_PAT).trim() : ''),
           github_pat: String(form.githubPat || '').trim() || (typeof NOVUS_INSTALLER_GITHUB_PAT !== 'undefined' ? String(NOVUS_INSTALLER_GITHUB_PAT).trim() : ''),
           MasterKeyMode: form.masterKeyMode,

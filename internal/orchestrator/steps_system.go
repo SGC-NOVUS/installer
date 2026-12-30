@@ -36,17 +36,28 @@ func repositoriesCommand(platform platformProfile) string {
 }
 
 // stackInstallCommand installs the Go-native NOVUS-OS runtime dependencies:
-// Nginx, PostgreSQL, Fail2Ban, UFW, Certbot, and creates least-privilege system users.
+// Nginx, PostgreSQL (skipped server package when using external managed PG),
+// Fail2Ban, UFW, Certbot, and creates least-privilege system users.
 func stackInstallCommand() string {
+	return stackInstallCommandForDB("local")
+}
+
+func stackInstallCommandForDB(dbMode string) string {
+	pgPackages := "postgresql postgresql-client"
+	enableServices := "systemctl enable --now postgresql nginx"
+	if strings.EqualFold(strings.TrimSpace(dbMode), "external") {
+		pgPackages = "postgresql-client"
+		enableServices = "systemctl enable --now nginx"
+	}
 	return strings.Join([]string{
 		"apt-get update -qq",
 		"DEBIAN_FRONTEND=noninteractive apt-get install -y " +
-			"nginx postgresql postgresql-client fail2ban ufw " +
+			"nginx " + pgPackages + " fail2ban ufw " +
 			"certbot python3-certbot-nginx python3-certbot-dns-cloudflare " +
 			"curl wget git tar gzip jq openssl ca-certificates gnupg openssh-server",
 		"id -u novus >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin novus",
 		"id -u novus_id >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin novus_id",
-		"systemctl enable --now postgresql nginx",
+		enableServices,
 		"install -d -m 0755 /etc/novus",
 		"install -d -m 0750 -o root -g novus /etc/novus/secrets",
 		"install -d -m 0700 -o novus -g novus /etc/novus/panel-go /var/lib/novus-panel",
@@ -56,20 +67,31 @@ func stackInstallCommand() string {
 }
 
 // postgresConfigurationCommand creates least-privilege PostgreSQL roles
-// (novus_panel, novus_id — NO SUPERUSER, NO CREATEDB, NO CREATEROLE) and the
-// three system databases (novus_os, novus_id, novus_sd).
+// (novus_panel, novus_id, novus — NO SUPERUSER, NO CREATEDB, NO CREATEROLE) and
+// the three system databases (novus_os, novus_id, novus_sd). For external
+// managed PostgreSQL (e.g. Azure Flexible Server), it creates the three logical
+// databases if missing and skips local role creation.
 func postgresConfigurationCommand(req SetupRequest) string {
-	_ = req // peer auth over local Unix socket; no root password needed in SQL
+	osDB, idDB, sdDB := req.effectiveDBNames()
+	if req.effectiveDBMode() == "external" {
+		adminDSN := buildPostgresDSN(req, "postgres")
+		var cmds []string
+		for _, dbName := range []string{osDB, idDB, sdDB} {
+			q := fmt.Sprintf("SELECT 'CREATE DATABASE %s' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '%s')\\gexec", dbName, dbName)
+			cmds = append(cmds, fmt.Sprintf("psql -v ON_ERROR_STOP=1 --dbname=%s -c %s || true", shellQuote(adminDSN), shellQuote(q)))
+		}
+		return strings.Join(cmds, " && ")
+	}
 	sql := strings.Join([]string{
 		fmt.Sprintf("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN CREATE ROLE %s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; END IF; END $$;", defaultSystemDBUser, defaultSystemDBUser),
 		fmt.Sprintf("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN CREATE ROLE %s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; END IF; END $$;", defaultIdentityDBUser, defaultIdentityDBUser),
-		fmt.Sprintf("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'novus') THEN CREATE ROLE novus LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; END IF; END $$;"),
-		fmt.Sprintf("SELECT 'CREATE DATABASE %s OWNER %s' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '%s')\\gexec", defaultOSDBName, defaultSystemDBUser, defaultOSDBName),
-		fmt.Sprintf("SELECT 'CREATE DATABASE %s OWNER %s' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '%s')\\gexec", defaultIDDBName, defaultSystemDBUser, defaultIDDBName),
-		fmt.Sprintf("SELECT 'CREATE DATABASE %s OWNER %s' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '%s')\\gexec", defaultSDDBName, defaultSystemDBUser, defaultSDDBName),
-		fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO %s;", defaultIDDBName, defaultIdentityDBUser),
-		fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO novus;", defaultOSDBName),
-		fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO novus;", defaultIDDBName),
+		"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'novus') THEN CREATE ROLE novus LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE; END IF; END $$;",
+		fmt.Sprintf("SELECT 'CREATE DATABASE %s OWNER %s' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '%s')\\gexec", osDB, defaultSystemDBUser, osDB),
+		fmt.Sprintf("SELECT 'CREATE DATABASE %s OWNER %s' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '%s')\\gexec", idDB, defaultSystemDBUser, idDB),
+		fmt.Sprintf("SELECT 'CREATE DATABASE %s OWNER %s' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '%s')\\gexec", sdDB, defaultSystemDBUser, sdDB),
+		fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO %s;", idDB, defaultIdentityDBUser),
+		fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO novus;", osDB),
+		fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO novus;", idDB),
 	}, "\n")
 
 	return fmt.Sprintf(
@@ -78,19 +100,35 @@ func postgresConfigurationCommand(req SetupRequest) string {
 	)
 }
 
-// postgresMigrationsCommand applies all shipped PostgreSQL migrations in sorted
-// order and applies least-privilege grants for novus_id.
-func postgresMigrationsCommand() string {
+// postgresMigrationsCommand invokes the shipped deploy/migrate-postgres.sh so
+// migrations are routed correctly across novus_os, novus_id, and novus_sd and
+// least-privilege runtime grants are applied.
+func postgresMigrationsCommand(req SetupRequest) string {
+	osDB, idDB, sdDB := req.effectiveDBNames()
+	migrateScript := goDeployRoot + "/deploy/migrate-postgres.sh"
+	migrationsDir := goDeployRoot + "/database/migrations_pg"
+	grantsSQL := goDeployRoot + "/deploy/templates/novus-id-postgres-grants.sql"
+
+	if req.effectiveDBMode() == "external" {
+		osDSN := buildPostgresDSN(req, osDB)
+		idDSN := buildPostgresDSN(req, idDB)
+		sdDSN := buildPostgresDSN(req, sdDB)
+		return fmt.Sprintf(
+			"NOVUS_POSTGRES_DSN=%s NOVUS_ID_POSTGRES_DSN=%s NOVUS_SD_POSTGRES_DSN=%s NOVUS_PG_MIGRATIONS_DIR=%s NOVUS_PG_MIGRATE_AS_DATABASE_OWNER=0 NOVUS_PG_GRANT_PANEL_RUNTIME=0 bash %s",
+			shellQuote(osDSN), shellQuote(idDSN), shellQuote(sdDSN), shellQuote(migrationsDir), shellQuote(migrateScript),
+		)
+	}
+
 	return strings.Join([]string{
-		"if [ -d " + shellQuote(goDeployRoot+"/database/migrations_pg") + " ]; then " +
-			"for sql in " + shellQuote(goDeployRoot+"/database/migrations_pg") + "/*.sql; do " +
-			"[ -f \"$sql\" ] || continue; " +
-			"sudo -u postgres psql -v ON_ERROR_STOP=1 -d " + shellQuote(defaultOSDBName) + " -f \"$sql\" || true; " +
-			"done; " +
-			"fi",
-		"if [ -f " + shellQuote(goDeployRoot+"/deploy/templates/novus-id-postgres-grants.sql") + " ]; then " +
-			"sudo -u postgres psql -v ON_ERROR_STOP=1 -d " + shellQuote(defaultIDDBName) + " -f " + shellQuote(goDeployRoot+"/deploy/templates/novus-id-postgres-grants.sql") + " || true; " +
-			"fi",
+		fmt.Sprintf(
+			"sudo -u postgres env NOVUS_POSTGRES_DSN=%s NOVUS_ID_POSTGRES_DSN=%s NOVUS_SD_POSTGRES_DSN=%s NOVUS_PG_MIGRATIONS_DIR=%s NOVUS_PG_MIGRATE_AS_DATABASE_OWNER=1 NOVUS_PG_GRANT_PANEL_RUNTIME=1 bash %s",
+			shellQuote("host=/var/run/postgresql port=5432 dbname="+osDB+" user=postgres"),
+			shellQuote("host=/var/run/postgresql port=5432 dbname="+idDB+" user=postgres"),
+			shellQuote("host=/var/run/postgresql port=5432 dbname="+sdDB+" user=postgres"),
+			shellQuote(migrationsDir),
+			shellQuote(migrateScript),
+		),
+		"if [ -f " + shellQuote(grantsSQL) + " ]; then sudo -u postgres psql -v ON_ERROR_STOP=1 -d " + shellQuote(idDB) + " -f " + shellQuote(grantsSQL) + "; fi",
 	}, " && ")
 }
 

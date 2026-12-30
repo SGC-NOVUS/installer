@@ -2,16 +2,12 @@ package orchestrator
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	_ "embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -198,6 +194,14 @@ type SetupRequest struct {
 	AdminPassword      string
 	DBRootPassword     string
 	DBPanelPassword    string
+	DBMode             string
+	DBHost             string
+	DBPort             int
+	DBUser             string
+	DBSSLMode          string
+	DBOSName           string
+	DBIDName           string
+	DBSDName           string
 	MasterKeyMode      string
 	MasterKey          string
 	MasterKeyBackend   string
@@ -517,8 +521,17 @@ func (req SetupRequest) Validate() error {
 		"Domain":          req.Domain,
 		"AdminEmail":      req.AdminEmail,
 		"AdminPassword":   req.AdminPassword,
-		"DBRootPassword":  req.DBRootPassword,
 		"DBPanelPassword": req.DBPanelPassword,
+	}
+	dbMode := req.effectiveDBMode()
+	if dbMode != "local" && dbMode != "external" {
+		return fmt.Errorf("setup_request_invalid:db_mode_invalid")
+	}
+	if dbMode == "local" {
+		checks["DBRootPassword"] = req.DBRootPassword
+	} else {
+		checks["DBHost"] = req.DBHost
+		checks["DBUser"] = req.DBUser
 	}
 
 	for field, value := range checks {
@@ -536,8 +549,31 @@ func (req SetupRequest) Validate() error {
 	if err := validatePasswordStrength("admin_password", req.AdminPassword); err != nil {
 		return err
 	}
-	if err := validatePasswordStrength("db_root_password", req.DBRootPassword); err != nil {
-		return err
+	if dbMode == "local" {
+		if err := validatePasswordStrength("db_root_password", req.DBRootPassword); err != nil {
+			return err
+		}
+	} else {
+		if err := validateInstallHost(req.DBHost); err != nil {
+			return fmt.Errorf("setup_request_invalid:db_host_invalid")
+		}
+		if port := req.effectiveDBPort(); port < 1 || port > 65535 {
+			return fmt.Errorf("setup_request_invalid:db_port_invalid")
+		}
+		if strings.ContainsAny(req.DBUser, "\x00\r\n'\"`$;&|<>()\\") {
+			return fmt.Errorf("setup_request_invalid:db_user_invalid")
+		}
+		switch req.effectiveDBSSLMode() {
+		case "require", "verify-full", "verify-ca", "prefer", "disable":
+		default:
+			return fmt.Errorf("setup_request_invalid:db_ssl_mode_invalid")
+		}
+		osDB, idDB, sdDB := req.effectiveDBNames()
+		for _, dbName := range []string{osDB, idDB, sdDB} {
+			if !pgIdentifierPattern.MatchString(dbName) {
+				return fmt.Errorf("setup_request_invalid:db_name_invalid")
+			}
+		}
 	}
 	if err := validatePasswordStrength("db_panel_password", req.DBPanelPassword); err != nil {
 		return err
@@ -863,8 +899,8 @@ func (r *Runner) buildInstallSteps(request SetupRequest, domain string, platform
 		},
 		{
 			Name: "Установка стека Nginx и PostgreSQL",
-			Run: func(ctx context.Context, _ SetupRequest, runner *Runner) error {
-				return runner.runPTYCommand(ctx, stackInstallCommand())
+			Run: func(ctx context.Context, req SetupRequest, runner *Runner) error {
+				return runner.runPTYCommand(ctx, stackInstallCommandForDB(req.effectiveDBMode()))
 			},
 		},
 		{
@@ -922,8 +958,8 @@ func (r *Runner) buildInstallSteps(request SetupRequest, domain string, platform
 		},
 		{
 			Name: "Миграции PostgreSQL",
-			Run: func(ctx context.Context, _ SetupRequest, runner *Runner) error {
-				return runner.runPTYCommand(ctx, postgresMigrationsCommand())
+			Run: func(ctx context.Context, req SetupRequest, runner *Runner) error {
+				return runner.runPTYCommand(ctx, postgresMigrationsCommand(req))
 			},
 		},
 		{
@@ -1243,7 +1279,7 @@ func panelDeploymentCommand(panelReleaseURL string, githubPAT string) string {
 }
 
 func panelBridgeCommand() string {
-	return postgresMigrationsCommand()
+	return postgresMigrationsCommand(SetupRequest{})
 }
 
 func panelSetupStripCommand() string {
@@ -1268,7 +1304,7 @@ func (r *Runner) generatePanelEnvironment(ctx context.Context, req SetupRequest,
 	}
 	appURL := buildFinishURL(domain, req.effectiveSSLMode())
 	panelEnvContents := renderPanelEnvironment(req, appURL, "", masterKey, sharedSecret)
-	idEnvContents := renderGoIDEnvironment(domain)
+	idEnvContents := renderGoIDEnvironmentWithDB(req, domain)
 	description := "generate Go panel/id env, master.sealed, node.kek, and ECDSA signing key"
 
 	return r.runLocalAction(ctx, description, func() error {
@@ -1296,8 +1332,20 @@ func (r *Runner) generatePanelEnvironment(ctx context.Context, req SetupRequest,
 			return err
 		}
 
-		// Write master.sealed for systemd LoadCredential=master.sealed:/etc/novus/secrets/master.sealed
-		if err := writeOwnedFile(masterSealedPath, []byte(masterKey+"\n"), 0o600, 0, 0); err != nil {
+		// Seal master.sealed in NOVUS_HYBRID_AUTO_UNSEAL_V1 format expected by novus-panel.
+		masterKeyBytes, err := resolveMasterKeyBytes(masterKey)
+		if err != nil {
+			return err
+		}
+		fingerprint, err := hybridHardwareFingerprint()
+		if err != nil {
+			return fmt.Errorf("master_key_fingerprint_failed:%w", err)
+		}
+		sealedPayload, err := encodeHybridSealedMasterKey(masterKeyBytes, fingerprint)
+		if err != nil {
+			return err
+		}
+		if err := writeOwnedFile(masterSealedPath, sealedPayload, 0o640, 0, novusGID); err != nil {
 			return err
 		}
 		if err := writeOwnedFile(pendingMasterKeyPath, []byte{}, 0o600, 0, 0); err != nil {
@@ -1329,17 +1377,12 @@ func (r *Runner) generatePanelEnvironment(ctx context.Context, req SetupRequest,
 			}
 		}
 
-		// Generate ECDSA P-256 OIDC signer key for novus-id if not already present.
+		// Generate RSA-2048 PKCS#8 OIDC signer key required by novus-id if not already present.
 		if _, statErr := os.Stat(idSignerKeyPath); errors.Is(statErr, os.ErrNotExist) {
-			priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			pemBytes, err := generateRSASignerKeyPEM()
 			if err != nil {
-				return fmt.Errorf("id_signer_generate_failed:%w", err)
+				return err
 			}
-			der, err := x509.MarshalPKCS8PrivateKey(priv)
-			if err != nil {
-				return fmt.Errorf("id_signer_marshal_failed:%w", err)
-			}
-			pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 			if err := writeOwnedFile(idSignerKeyPath, pemBytes, 0o600, idUID, idGID); err != nil {
 				return err
 			}
@@ -1769,11 +1812,85 @@ const nginxErrorPagesBlock = `
 `
 
 func nginxServerNames(domain string) string {
+	return strings.TrimSpace(domain)
+}
+
+func renderNginxIdentityHTTPVHost(domain string) string {
 	d := strings.TrimSpace(domain)
 	if isIPAddressHost(d) {
-		return d
+		return ""
 	}
-	return fmt.Sprintf("%s id.%s", d, d)
+	return fmt.Sprintf(`
+server {
+	listen 80;
+	listen [::]:80;
+	server_name id.%s;
+
+	location ^~ /.well-known/acme-challenge/ {
+		root %s;
+		default_type text/plain;
+	}
+
+	location = /health {
+		return 404;
+	}
+
+	location / {
+		proxy_http_version 1.1;
+		proxy_set_header Host $http_host;
+		proxy_set_header X-Real-IP $remote_addr;
+		proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto $scheme;
+		proxy_read_timeout 15s;
+		proxy_pass http://%s;
+	}
+}
+`, d, panelPublicRoot, idHTTPAddr)
+}
+
+func renderNginxIdentityTLSVHost(domain string, certificatePath string, privateKeyPath string) string {
+	d := strings.TrimSpace(domain)
+	if isIPAddressHost(d) {
+		return ""
+	}
+	return fmt.Sprintf(`
+server {
+	listen 80;
+	listen [::]:80;
+	server_name id.%s;
+	return 301 https://$host$request_uri;
+}
+
+server {
+	listen 443 ssl;
+	listen [::]:443 ssl;
+	http2 on;
+	server_name id.%s;
+
+	ssl_certificate %s;
+	ssl_certificate_key %s;
+
+	add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+	add_header X-Content-Type-Options "nosniff" always;
+	add_header X-Robots-Tag "noindex, nofollow" always;
+
+	client_max_body_size 64k;
+
+	location = /health {
+		return 404;
+	}
+
+	location / {
+		proxy_http_version 1.1;
+		proxy_set_header Host $http_host;
+		proxy_set_header X-Real-IP $remote_addr;
+		proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto https;
+		proxy_read_timeout 15s;
+		proxy_pass http://%s;
+	}
+}
+`, d, d, certificatePath, privateKeyPath, idHTTPAddr)
 }
 
 func renderNginxVHost(domain string) string {
@@ -1815,12 +1932,13 @@ func renderNginxVHost(domain string) string {
 	location ~ /\.(?!well-known).* {
 		deny all;
 	}
-%s}`,
+%s}%s`,
 		nginxServerNames(domain),
 		panelPublicRoot,
 		panelHTTPAddr,
 		panelHTTPAddr,
 		nginxErrorPagesBlock,
+		renderNginxIdentityHTTPVHost(domain),
 	)
 }
 
@@ -1873,7 +1991,7 @@ server {
 	location ~ /\.(?!well-known).* {
 		deny all;
 	}
-%s}`,
+%s}%s`,
 		nginxServerNames(domain),
 		nginxServerNames(domain),
 		certificatePath,
@@ -1881,6 +1999,7 @@ server {
 		panelHTTPAddr,
 		panelHTTPAddr,
 		nginxErrorPagesBlock,
+		renderNginxIdentityTLSVHost(domain, certificatePath, privateKeyPath),
 	)
 }
 
@@ -1902,20 +2021,81 @@ func customPrivateKeyPath(domain string) string {
 
 // [Duplicate normalizeDomain removed - canonical in runner.go]
 
+func (req SetupRequest) effectiveDBMode() string {
+	switch strings.ToLower(strings.TrimSpace(req.DBMode)) {
+	case "", "local":
+		return "local"
+	default:
+		return strings.ToLower(strings.TrimSpace(req.DBMode))
+	}
+}
+
+func (req SetupRequest) effectiveDBPort() int {
+	if req.DBPort <= 0 {
+		return 5432
+	}
+	return req.DBPort
+}
+
+func (req SetupRequest) effectiveDBSSLMode() string {
+	mode := strings.ToLower(strings.TrimSpace(req.DBSSLMode))
+	if mode != "" {
+		return mode
+	}
+	if req.effectiveDBMode() == "external" {
+		return "require"
+	}
+	return "disable"
+}
+
+func (req SetupRequest) effectiveDBNames() (string, string, string) {
+	osDB := firstNonEmpty(strings.TrimSpace(req.DBOSName), defaultOSDBName)
+	idDB := firstNonEmpty(strings.TrimSpace(req.DBIDName), defaultIDDBName)
+	sdDB := firstNonEmpty(strings.TrimSpace(req.DBSDName), defaultSDDBName)
+	return osDB, idDB, sdDB
+}
+
+var pgIdentifierPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
+
+func buildPostgresDSN(req SetupRequest, dbName string) string {
+	if req.effectiveDBMode() != "external" {
+		return "host=/var/run/postgresql port=5432 dbname=" + dbName + " user=novus"
+	}
+	u := &url.URL{
+		Scheme:   "postgresql",
+		User:     url.UserPassword(strings.TrimSpace(req.DBUser), req.DBPanelPassword),
+		Host:     net.JoinHostPort(strings.TrimSpace(req.DBHost), strconv.Itoa(req.effectiveDBPort())),
+		Path:     "/" + dbName,
+		RawQuery: "sslmode=" + url.QueryEscape(req.effectiveDBSSLMode()),
+	}
+	return u.String()
+}
+
 func renderPanelEnvironment(req SetupRequest, appURL string, _ string, _ string, sharedSecret string) string {
 	jwtBytes := make([]byte, 32)
 	ptyBytes := make([]byte, 32)
+	agentSecretBytes := make([]byte, 32)
+	uuidBytes := make([]byte, 16)
 	_, _ = rand.Read(jwtBytes)
 	_, _ = rand.Read(ptyBytes)
+	_, _ = rand.Read(agentSecretBytes)
+	_, _ = rand.Read(uuidBytes)
+	// RFC 4122 version 4 UUID required by novus-panel --production.
+	uuidBytes[6] = (uuidBytes[6] & 0x0f) | 0x40
+	uuidBytes[8] = (uuidBytes[8] & 0x3f) | 0x80
+	panelUUID := fmt.Sprintf("%x-%x-%x-%x-%x", uuidBytes[0:4], uuidBytes[4:6], uuidBytes[6:8], uuidBytes[8:10], uuidBytes[10:16])
+	osDB, idDB, _ := req.effectiveDBNames()
 
 	lines := []string{
 		"NOVUS_PANEL_HTTP_ADDR=" + quoteEnvValue(panelHTTPAddr),
 		"NOVUS_PANEL_TRUSTED_PROXY_IP=127.0.0.1",
 		"NOVUS_PANEL_ENV_FILE=/dev/null",
-		"NOVUS_POSTGRES_DSN=" + quoteEnvValue("host=/var/run/postgresql port=5432 dbname="+defaultOSDBName+" user=novus"),
-		"NOVUS_ID_POSTGRES_DSN=" + quoteEnvValue("host=/var/run/postgresql port=5432 dbname="+defaultIDDBName+" user=novus"),
+		"NOVUS_POSTGRES_DSN=" + quoteEnvValue(buildPostgresDSN(req, osDB)),
+		"NOVUS_ID_POSTGRES_DSN=" + quoteEnvValue(buildPostgresDSN(req, idDB)),
 		"NOVUS_PTY_ALLOWED_ORIGINS=" + quoteEnvValue(appURL),
 		"NOVUS_NODE_SECRET_KEK_FILE=" + quoteEnvValue(panelNodeKEKPath),
+		"NOVUS_PANEL_UUID=" + quoteEnvValue(panelUUID),
+		"NOVUS_AGENT_SHARED_SECRET=" + quoteEnvValue(hex.EncodeToString(agentSecretBytes)),
 		"NOVUS_PANEL_JWT_SECRET=" + quoteEnvValue(hex.EncodeToString(jwtBytes)),
 		"NOVUS_PTY_TICKET_SECRET=" + quoteEnvValue(hex.EncodeToString(ptyBytes)),
 		"NOVUS_LICENSE_ENFORCEMENT=off",
@@ -1931,12 +2111,24 @@ func renderPanelEnvironment(req SetupRequest, appURL string, _ string, _ string,
 }
 
 func renderGoIDEnvironment(domain string) string {
-	issuer := "https://id." + strings.TrimSpace(domain)
+	return renderGoIDEnvironmentWithDB(SetupRequest{}, domain)
+}
+
+func renderGoIDEnvironmentWithDB(req SetupRequest, domain string) string {
+	d := strings.TrimSpace(domain)
+	issuer := "https://id." + d
+	_, idDB, _ := req.effectiveDBNames()
+	dsn := "host=/var/run/postgresql port=5432 dbname=" + idDB + " user=" + defaultIdentityDBUser
+	if req.effectiveDBMode() == "external" {
+		dsn = buildPostgresDSN(req, idDB)
+	}
 	lines := []string{
 		"NOVUS_ID_HTTP_ADDR=" + quoteEnvValue(idHTTPAddr),
 		"NOVUS_ID_ISSUER=" + quoteEnvValue(issuer),
-		"NOVUS_ID_POSTGRES_DSN=" + quoteEnvValue("host=/var/run/postgresql port=5432 dbname="+defaultIDDBName+" user="+defaultIdentityDBUser),
+		"NOVUS_ID_POSTGRES_DSN=" + quoteEnvValue(dsn),
 		"NOVUS_ID_SIGNER_FILE=" + quoteEnvValue(idSignerKeyPath),
+		"NOVUS_ID_PORTAL_URL=" + quoteEnvValue("https://"+d+"/ru/account"),
+		"NOVUS_ID_PUBLIC_SITE_URL=" + quoteEnvValue("https://"+d),
 	}
 	return strings.Join(lines, "\n") + "\n"
 }

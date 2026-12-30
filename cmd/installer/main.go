@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,7 +22,7 @@ import (
 )
 
 const (
-	listenAddr        = ":8080"
+	defaultListenAddr = ":8080"
 	preflightDeadline = time.Second
 	shutdownTimeout   = 5 * time.Second
 )
@@ -29,8 +30,10 @@ const (
 func main() {
 	devMode := flag.Bool("dev", false, "run installer with relaxed preflight checks")
 	dryRun := flag.Bool("dry-run", false, "simulate installer commands without mutating the host")
+	listenAddrFlag := flag.String("listen", defaultListenAddr, "HTTP listen address for installer web UI (e.g. :8080 or 127.0.0.1:8099)")
 	showVersion := flag.Bool("version", false, "print installer version and exit")
 	flag.Parse()
+	listenAddr := *listenAddrFlag
 
 	if *showVersion {
 		fmt.Printf("novus-installer %s\n", version.Info())
@@ -48,7 +51,7 @@ func main() {
 		// Print banner even on preflight failure — user may need --dev flag.
 		token, tokenErr := generateToken()
 		if tokenErr == nil {
-			printBannerFallback(token, *devMode, *dryRun, err)
+			printBannerFallback(listenAddr, token, *devMode, *dryRun, err)
 		}
 		log.Fatalf("novus-installer preflight failed: %v", err)
 	}
@@ -77,7 +80,7 @@ func main() {
 		log.Fatalf("installer_web_init_failed: %v", err)
 	}
 
-	printBanner(result, token, *dryRun)
+	printBanner(listenAddr, result, token, *dryRun)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -111,9 +114,17 @@ func generateToken() (string, error) {
 	return hex.EncodeToString(raw), nil
 }
 
-func printBannerFallback(token string, devMode bool, dryRun bool, preflightErr error) {
+func formatInstallerURL(hostHint string, listenAddr string, token string) string {
+	addr := strings.TrimSpace(listenAddr)
+	if strings.HasPrefix(addr, ":") {
+		return fmt.Sprintf("http://%s%s/?token=%s", hostHint, addr, token)
+	}
+	return fmt.Sprintf("http://%s/?token=%s", addr, token)
+}
+
+func printBannerFallback(listenAddr string, token string, devMode bool, dryRun bool, preflightErr error) {
 	hostHint := detectHostHint()
-	installerURL := fmt.Sprintf("http://%s%s/?token=%s", hostHint, listenAddr, token)
+	installerURL := formatInstallerURL(hostHint, listenAddr, token)
 
 	_, _ = fmt.Fprintf(os.Stdout, "\n")
 	_, _ = fmt.Fprintf(os.Stdout, "============================================================\n")
@@ -141,9 +152,9 @@ func printWarnings(result *preflight.Result) {
 
 }
 
-func printBanner(result *preflight.Result, token string, dryRun bool) {
+func printBanner(listenAddr string, result *preflight.Result, token string, dryRun bool) {
 	hostHint := detectHostHint()
-	installerURL := fmt.Sprintf("http://%s%s/?token=%s", hostHint, listenAddr, token)
+	installerURL := formatInstallerURL(hostHint, listenAddr, token)
 	preflightStatus := "Pre-flight: OK"
 	executionMode := "live execution"
 	osLine := result.OS.DisplayName()

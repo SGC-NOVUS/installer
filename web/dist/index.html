@@ -3500,23 +3500,85 @@
                     <div :class="isStepAdvanced(4) ? 'form-grid--2' : 'form-stack gap-6'">
                       <div class="form-stack gap-6">
                         <div class="surface-card">
-                          <div class="inline-label-row">
-                            <label for="db-root-password" class="field-label">{{ t('wizard.database.rootPassword') }}</label>
-                            <button type="button" class="pill pill--accent" @click="generatePassword('dbRootPassword')">{{ t('wizard.database.generateAndCopy') }}</button>
-                          </div>
-                          <div class="field-shell">
-                            <input data-bwignore="true" data-1p-ignore="true" autocomplete="off" id="db-root-password" v-model="form.dbRootPassword" :type="isVisible('dbRootPassword') ? 'text' : 'password'" autocomplete="new-password" :placeholder="t('wizard.database.rootPlaceholder')" class="field-control field-control--with-action">
-                            <button type="button" class="field-action" @click="toggleVisibility('dbRootPassword')">
-                              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                <path v-if="isVisible('dbRootPassword')" d="M17.94 17.94A10.94 10.94 0 0 1 12 20C7 20 2.73 16.89 1 12c.92-2.6 2.76-4.81 5.06-6.32"></path>
-                                <path v-if="isVisible('dbRootPassword')" d="M10.58 10.58A2 2 0 0 0 12 14a2 2 0 0 0 1.42-.58"></path>
-                                <path v-if="isVisible('dbRootPassword')" d="M1 1l22 22"></path>
-                                <path v-if="!isVisible('dbRootPassword')" d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12Z"></path>
-                                <circle v-if="!isVisible('dbRootPassword')" cx="12" cy="12" r="3"></circle>
-                              </svg>
+                          <label class="field-label">{{ t('wizard.database.modeLabel') }}</label>
+                          <div class="mode-grid">
+                            <button type="button" :class="['mode-card', { 'is-active': form.dbMode === 'local' }]" @click="form.dbMode = 'local'">
+                              <span class="mode-label">{{ t('wizard.database.modeLocal') }}</span>
+                              <span class="mode-copy">{{ t('wizard.database.modeLocalHint') }}</span>
+                            </button>
+                            <button type="button" :class="['mode-card', { 'is-active': form.dbMode === 'external' }]" @click="form.dbMode = 'external'">
+                              <span class="mode-label">{{ t('wizard.database.modeExternal') }}</span>
+                              <span class="mode-copy">{{ t('wizard.database.modeExternalHint') }}</span>
                             </button>
                           </div>
                         </div>
+
+                        <template v-if="form.dbMode === 'local'">
+                          <div class="surface-card">
+                            <div class="inline-label-row">
+                              <label for="db-root-password" class="field-label">{{ t('wizard.database.rootPassword') }}</label>
+                              <button type="button" class="pill pill--accent" @click="generatePassword('dbRootPassword')">{{ t('wizard.database.generateAndCopy') }}</button>
+                            </div>
+                            <div class="field-shell">
+                              <input data-bwignore="true" data-1p-ignore="true" autocomplete="off" id="db-root-password" v-model="form.dbRootPassword" :type="isVisible('dbRootPassword') ? 'text' : 'password'" autocomplete="new-password" :placeholder="t('wizard.database.rootPlaceholder')" class="field-control field-control--with-action">
+                              <button type="button" class="field-action" @click="toggleVisibility('dbRootPassword')">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                  <path v-if="isVisible('dbRootPassword')" d="M17.94 17.94A10.94 10.94 0 0 1 12 20C7 20 2.73 16.89 1 12c.92-2.6 2.76-4.81 5.06-6.32"></path>
+                                  <path v-if="isVisible('dbRootPassword')" d="M10.58 10.58A2 2 0 0 0 12 14a2 2 0 0 0 1.42-.58"></path>
+                                  <path v-if="isVisible('dbRootPassword')" d="M1 1l22 22"></path>
+                                  <path v-if="!isVisible('dbRootPassword')" d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12Z"></path>
+                                  <circle v-if="!isVisible('dbRootPassword')" cx="12" cy="12" r="3"></circle>
+                                </svg>
+                              </button>
+                            </div>
+                          </div>
+                        </template>
+
+                        <template v-else>
+                          <div class="surface-card form-stack gap-4">
+                            <p class="surface-meta">{{ t('wizard.database.azureHint') }}</p>
+                            <div class="form-grid--2">
+                              <div>
+                                <label for="db-host" class="field-label">{{ t('wizard.database.host') }}</label>
+                                <input id="db-host" v-model="form.dbHost" type="text" autocomplete="off" :placeholder="t('wizard.database.hostPlaceholder')" class="field-control">
+                              </div>
+                              <div>
+                                <label for="db-port" class="field-label">{{ t('wizard.database.port') }}</label>
+                                <input id="db-port" v-model="form.dbPort" type="number" min="1" max="65535" placeholder="5432" class="field-control">
+                              </div>
+                            </div>
+                            <div class="form-grid--2">
+                              <div>
+                                <label for="db-user" class="field-label">{{ t('wizard.database.user') }}</label>
+                                <input id="db-user" v-model="form.dbUser" type="text" autocomplete="off" :placeholder="t('wizard.database.userPlaceholder')" class="field-control">
+                              </div>
+                              <div>
+                                <label for="db-ssl-mode" class="field-label">{{ t('wizard.database.sslMode') }}</label>
+                                <select id="db-ssl-mode" v-model="form.dbSslMode" class="field-control">
+                                  <option value="require">require (Azure)</option>
+                                  <option value="verify-full">verify-full</option>
+                                  <option value="verify-ca">verify-ca</option>
+                                  <option value="prefer">prefer</option>
+                                  <option value="disable">disable</option>
+                                </select>
+                              </div>
+                            </div>
+                            <div class="form-grid--3">
+                              <div>
+                                <label for="db-os-name" class="field-label">{{ t('wizard.database.dbOsName') }}</label>
+                                <input id="db-os-name" v-model="form.dbOsName" type="text" autocomplete="off" placeholder="novus_os" class="field-control">
+                              </div>
+                              <div>
+                                <label for="db-id-name" class="field-label">{{ t('wizard.database.dbIdName') }}</label>
+                                <input id="db-id-name" v-model="form.dbIdName" type="text" autocomplete="off" placeholder="novus_id" class="field-control">
+                              </div>
+                              <div>
+                                <label for="db-sd-name" class="field-label">{{ t('wizard.database.dbSdName') }}</label>
+                                <input id="db-sd-name" v-model="form.dbSdName" type="text" autocomplete="off" placeholder="novus_sd" class="field-control">
+                              </div>
+                            </div>
+                          </div>
+                        </template>
 
                         <div class="surface-card">
                           <div class="inline-label-row">
@@ -3544,15 +3606,15 @@
                         <div class="metrics-grid summary-grid--2">
                           <div class="summary-card summary-card--dense">
                             <p class="summary-label">{{ t('wizard.database.osDatabase') }}</p>
-                            <p class="summary-value">novus_os</p>
+                            <p class="summary-value">{{ form.dbOsName || 'novus_os' }}</p>
                           </div>
                           <div class="summary-card summary-card--dense">
                             <p class="summary-label">{{ t('wizard.database.identityDatabase') }}</p>
-                            <p class="summary-value">novus_id</p>
+                            <p class="summary-value">{{ form.dbIdName || 'novus_id' }}</p>
                           </div>
                           <div class="summary-card summary-card--dense">
                             <p class="summary-label">{{ t('wizard.database.serviceDeskDatabase') }}</p>
-                            <p class="summary-value">novus_sd</p>
+                            <p class="summary-value">{{ form.dbSdName || 'novus_sd' }}</p>
                           </div>
                           <div class="summary-card summary-card--dense">
                             <p class="summary-label">{{ t('wizard.summary.ssl') }}</p>

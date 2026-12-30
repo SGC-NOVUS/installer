@@ -103,11 +103,86 @@ func TestGoPanelCommands(t *testing.T) {
 		}
 	}
 	bridge := panelBridgeCommand()
-	if !strings.Contains(bridge, "migrations_pg") || !strings.Contains(bridge, "psql") {
-		t.Error("bridge should apply PostgreSQL migrations")
+	if !strings.Contains(bridge, "migrate-postgres.sh") || !strings.Contains(bridge, "novus-id-postgres-grants.sql") {
+		t.Errorf("bridge should invoke migrate-postgres.sh and grants SQL, got: %s", bridge)
 	}
 	if strings.Contains(bridge, "composer") || strings.Contains(bridge, "artisan") {
 		t.Error("bridge must not reference composer or artisan")
+	}
+}
+
+func TestExternalPostgresAzureMode(t *testing.T) {
+	req := SetupRequest{
+		Domain:          "panel.example.com",
+		AdminEmail:      "admin@example.com",
+		AdminPassword:   "StrongPass!2026",
+		DBMode:          "external",
+		DBHost:          "myserver.postgres.database.azure.com",
+		DBPort:          5432,
+		DBUser:          "pgadmin",
+		DBPanelPassword: "PgStrongPass!2026",
+		DBSSLMode:       "require",
+		DBOSName:        "novus_os",
+		DBIDName:        "novus_id",
+		DBSDName:        "novus_sd",
+	}
+	if err := req.Validate(); err != nil {
+		t.Fatalf("external Azure PG request should be valid: %v", err)
+	}
+	stack := stackInstallCommandForDB("external")
+	if strings.Contains(stack, "postgresql postgresql-client") {
+		t.Error("external DB mode should not install local postgresql server")
+	}
+	if !strings.Contains(stack, "postgresql-client") {
+		t.Error("external DB mode must still install postgresql-client")
+	}
+	panelEnv := renderPanelEnvironment(req, "https://panel.example.com", "", "", "")
+	if !strings.Contains(panelEnv, "myserver.postgres.database.azure.com:5432/novus_os?sslmode=require") {
+		t.Errorf("panel env missing external Azure DSN: %s", panelEnv)
+	}
+	idEnv := renderGoIDEnvironmentWithDB(req, "example.com")
+	if !strings.Contains(idEnv, "myserver.postgres.database.azure.com:5432/novus_id?sslmode=require") {
+		t.Errorf("id env missing external Azure DSN: %s", idEnv)
+	}
+	if !strings.Contains(idEnv, "NOVUS_ID_PORTAL_URL=") || !strings.Contains(idEnv, "NOVUS_ID_PUBLIC_SITE_URL=") {
+		t.Errorf("id env missing portal/public URLs: %s", idEnv)
+	}
+	mig := postgresMigrationsCommand(req)
+	if !strings.Contains(mig, "NOVUS_PG_MIGRATE_AS_DATABASE_OWNER=0") || !strings.Contains(mig, "migrate-postgres.sh") {
+		t.Errorf("external migration command unexpected: %s", mig)
+	}
+}
+
+func TestHybridMasterKeySealAndRSASigner(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	fp := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	payload, err := encodeHybridSealedMasterKey(key, fp)
+	if err != nil {
+		t.Fatalf("encodeHybridSealedMasterKey failed: %v", err)
+	}
+	if !strings.Contains(string(payload), hybridMasterKeySealSignature) {
+		t.Errorf("missing signature in sealed payload: %s", string(payload))
+	}
+	rsaPEM, err := generateRSASignerKeyPEM()
+	if err != nil {
+		t.Fatalf("generateRSASignerKeyPEM failed: %v", err)
+	}
+	if !strings.Contains(string(rsaPEM), "BEGIN PRIVATE KEY") {
+		t.Error("expected PKCS#8 PRIVATE KEY PEM")
+	}
+}
+
+func TestRenderNginxIdentitySplitVHost(t *testing.T) {
+	httpVHost := renderNginxVHost("panel.example.com")
+	if !strings.Contains(httpVHost, "server_name id.panel.example.com;") || !strings.Contains(httpVHost, "proxy_pass http://127.0.0.1:18086;") {
+		t.Errorf("HTTP vhost missing dedicated id.* block:\n%s", httpVHost)
+	}
+	tlsVHost := renderNginxTLSVHost("panel.example.com", "/c.pem", "/k.pem")
+	if !strings.Contains(tlsVHost, "server_name id.panel.example.com;") || !strings.Contains(tlsVHost, "proxy_pass http://127.0.0.1:18086;") {
+		t.Errorf("TLS vhost missing dedicated id.* block:\n%s", tlsVHost)
 	}
 }
 
