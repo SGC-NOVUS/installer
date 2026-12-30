@@ -6,7 +6,21 @@
 
 ## [Unreleased]
 
+## [0.2.0-dev] - 2026-12-30
+
+### Added
+- Rewrote `internal/orchestrator` to deploy the Go-native NOVUS-OS stack (`novus-panel`, `novus-id`, `novus-agent`) on PostgreSQL with zero PHP/MariaDB dependencies.
+- Added External PostgreSQL support (e.g. Azure Database for PostgreSQL Flexible Server with 3 logical DBs in one slot and `sslmode=require`) in both backend validation/DSN rendering and wizard UI.
+- Added `-listen` CLI flag (default `:8080`) and dynamic `Accept-Language` / `Content-Language` / `notranslate` handling with extensible `locales/*.json` discovery.
+- Added `NOVUS_HYBRID_AUTO_UNSEAL_V1` `master.sealed` sealing, RSA-2048 PKCS#8 signer key generation for `novus-id`, dedicated `id.<domain>` Nginx vhost block, `NOVUS_PANEL_UUID` / `NOVUS_AGENT_SHARED_SECRET` generation, and `deploy/migrate-postgres.sh` + `novus-id-postgres-grants.sql` migration invocation.
+
 ### Fixed
+- Separated `systemdSetupCommand()` heredocs with newlines instead of `&&` so both `novus-id.service` and `novus-panel.service` are written cleanly.
+- Made `softCleanup()` and `hardCleanup()` non-destructive (never remove shared `/etc/novus/{certs,ssl}`, unrelated secrets, or purge `nginx`/`postgresql`/`certbot`/`fail2ban`).
+- Avoided pulling `postgresql-19` from PGDG when a PostgreSQL cluster (e.g. PG 18) is already installed.
+- Replaced hardcoded mojibake (`U+FFFD`) in the credentials banner with i18n keys (`install.credentialsSaved`, `install.downloadTxt`), updated downloaded TXT template to PostgreSQL, extended blob URL revoke delay to 10s, and wired `DBMode`/external DB fields into inline `submitSetup`.
+- Fixed `detectHostHint()` to prefer the external public IP and fixed `formatInstallerURL()` for explicit host:port `-listen` values.
+- Replaced missing `.mode-grid`/`.mode-card` classes on Step 4 with native `.choice-grid`/`.choice-card` classes.
 - При отмене install step audit trail теперь записывает ровно одно событие `step_canceled`, без дублирования lifecycle telemetry.
 
 ## [0.1.0] — 2026-07-18
