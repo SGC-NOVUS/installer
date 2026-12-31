@@ -300,11 +300,10 @@ func (r *Runner) run(ctx context.Context, request SetupRequest) {
 	}
 
 	r.writeLine("\x1b[36m================================================\x1b[0m\r\n")
-	r.writeLine("\x1b[36m[i] Будет установлено:\x1b[0m\r\n")
-	r.writeLine(" - Nginx, MariaDB, Redis\r\n")
-	r.writeLine(" - PHP 8.5 (FPM, CLI, модули)\r\n")
-	r.writeLine(" - Fail2Ban, UFW, Supervisor, Certbot\r\n")
-	r.writeLine(" - SGC-NOVUS Panel и Agent\r\n")
+	r.writeLine("\x1b[36m[i] Components to be installed:\x1b[0m\r\n")
+	r.writeLine(" - Nginx, PostgreSQL 18, Fail2Ban, UFW, Certbot\r\n")
+	r.writeLine(" - Go binaries: novus-panel, novus-id, novus-agent\r\n")
+	r.writeLine(" - Internal ECDSA P-256 mTLS CA and master.sealed\r\n")
 	r.writeLine("\x1b[36m================================================\x1b[0m\r\n\r\n")
 
 	platform, err := detectPlatformProfile()
@@ -1078,7 +1077,7 @@ func (r *Runner) buildInstallSteps(request SetupRequest, domain string, platform
 		Name: "Создание администратора NOVUS-ID",
 		Run: func(ctx context.Context, req SetupRequest, runner *Runner) error {
 			if runner.dryRun {
-				return runner.runLocalAction(ctx, "seed initial system_admin user in novus_id", func() error { return nil })
+				return runner.runLocalAction(ctx, "seed initial NID-0000000 (global_admin) user in novus_id", func() error { return nil })
 			}
 			passwordHash, err := hashAdminPassword(req.AdminPassword)
 			if err != nil {
@@ -1258,7 +1257,7 @@ func nginxAndSSLCommand(req SetupRequest, domain string, email string) string {
 			"install -d -m 0700 "+shellQuote("/root/.secrets/certbot"),
 			writeFileCommand(cloudflareCredsPath, "dns_cloudflare_api_token = "+strings.TrimSpace(req.CloudflareAPIToken)+"\n"),
 			"chmod 600 "+shellQuote(cloudflareCredsPath),
-			"certbot certonly --dns-cloudflare --dns-cloudflare-credentials "+shellQuote(cloudflareCredsPath)+" -d "+shellQuote(domain)+" -m "+shellQuote(strings.TrimSpace(email))+" --non-interactive --agree-tos",
+			"certbot certonly --dns-cloudflare --dns-cloudflare-credentials "+shellQuote(cloudflareCredsPath)+" -d "+shellQuote(domain)+" -d "+shellQuote("id."+domain)+" -m "+shellQuote(strings.TrimSpace(email))+" --non-interactive --agree-tos",
 			writeFileCommand(nginxSitePath, renderNginxTLSVHost(domain, letsEncryptFullchainPath(domain), letsEncryptPrivkeyPath(domain))),
 			"nginx -t",
 			"systemctl reload nginx || systemctl restart nginx",
@@ -1286,7 +1285,7 @@ func nginxAndSSLCommand(req SetupRequest, domain string, email string) string {
 			"systemctl reload nginx || systemctl restart nginx",
 		)
 		if effectiveSSLMode == "letsencrypt" {
-			commands = append(commands, "certbot --nginx -d "+shellQuote(domain)+" -m "+shellQuote(strings.TrimSpace(email))+" --non-interactive --agree-tos")
+			commands = append(commands, "certbot --nginx -d "+shellQuote(domain)+" -d "+shellQuote("id."+domain)+" -m "+shellQuote(strings.TrimSpace(email))+" --non-interactive --agree-tos")
 		}
 	}
 
@@ -1469,12 +1468,16 @@ func (r *Runner) generatePanelEnvironment(ctx context.Context, req SetupRequest,
 }
 
 func (r *Runner) writeBootstrapManifest(ctx context.Context, req SetupRequest, domain string) error {
+	dbTarget := "localhost"
+	if req.effectiveDBMode() == "external" {
+		dbTarget = net.JoinHostPort(strings.TrimSpace(req.DBHost), strconv.Itoa(req.effectiveDBPort()))
+	}
 	manifest := bootstrapManifest{
 		SchemaVersion:    "1.1",
 		InstallMode:      req.effectiveInstallMode(),
 		PanelVersion:     "latest",
 		Timestamp:        time.Now().UTC().Format(time.RFC3339),
-		DBTarget:         "localhost",
+		DBTarget:         dbTarget,
 		TargetDomain:     domain,
 		SSLMode:          req.effectiveSSLMode(),
 		MasterKeyBackend: req.effectiveMasterKeyBackend(),

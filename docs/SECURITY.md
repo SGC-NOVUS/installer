@@ -1,133 +1,72 @@
-# NOVUS Installer — Безопасность
-
-**Версия:** 0.1.0
-
+---
+id: installer-security
+title: Installer Security Model & Hardening
+description: Transparent security posture of novus-installer, covering bootstrap transport, tokens, cookies, download verification gaps, secret storage, and post-install backup checklist.
+sidebar_position: 8
+cluster: novus-os
+category: installer-security
+order: 80
+status: active
+version: 0.2.4-dev
+last_updated: 2026-12-31
 ---
 
-## 1. Модель угроз
+# Installer Security Model & Hardening
 
-Инсталлятор выполняется с root-правами на чистом VPS и управляет установкой всех компонентов. Угрозы:
+Because `novus-installer` runs as `root` and provisions cryptographic keys, database credentials, and initial admin access, operators must treat the installation window as high-sensitivity.
 
-- **Неавторизованный доступ:** злоумышленник подключается к веб-интерфейсу установщика
-- **Перехват токена:** токен в URL может быть перехвачен
-- **Shell injection:** вредоносный ввод в полях формы (домен, email, пароли)
-- **Утечка учётных данных:** пароли БД и админа в аргументах процессов
-- **Остаточные файлы:** временные файлы с чувствительными данными
+## Security Properties & Known Gaps
 
----
+| Area | Current Implementation (`v0.2.4-dev`) | Operator Mitigation |
+| --- | --- | --- |
+| **Bootstrap UI transport** | Plain HTTP (`--listen :8080` default); no built-in TLS or HTTPS redirect | Always bind to localhost (`--listen 127.0.0.1:8080`) and connect via SSH port forwarding (`ssh -L 8080:127.0.0.1:8080 ...`). Do not expose `:8080` directly to the internet. |
+| **Access token** | 16-byte (`crypto/rand`, 128-bit) hex token, reusable for the lifetime of the installer process | Stop the installer immediately with `Ctrl+C` if abandoned; never share the tokenized URL in tickets or chat logs. |
+| **Session cookie** | `novus_installer_token` (`HttpOnly`, `SameSite=Strict`, `MaxAge=3600`, no `Secure` flag) | Acceptable over `127.0.0.1` SSH tunnel; avoid plain HTTP over untrusted networks. |
+| **WebSocket origin check** | Accepts empty `Origin` or same `Host` | Rely on SSH tunnel + cookie auth. |
+| **Unauthenticated assets** | `GET /favicon.ico` and `GET /logo.png` bypass auth | Non-sensitive static images only. |
+| **Artifact integrity** | Installer checks HTTP success, minimum size, and `tar -tzf` readability for downloaded `novus-panel` / `novus-agent` artifacts — **no SHA-256 or signature verification yet** | Always verify `novus-installer` itself against `checksums.txt`. For high-assurance environments, host verified mirrors and override `NOVUS_INSTALLER_PANEL_RELEASE_URL` / `NOVUS_INSTALLER_AGENT_BINARY_URL`. |
+| **PTY log streaming** | Raw binary PTY bytes are relayed to WebSocket clients without server-side secret masking | Treat browser sessions and terminal recordings as sensitive until setup finishes. |
+| **Audit log** | `/etc/novus/installer-audit.log` (`0600`, JSON lines, no rotation) | Inspect and archive/remove if desired after verifying deployment. |
+| **License enforcement** | Written as `NOVUS_LICENSE_ENFORCEMENT=off` in `novus-panel.env` | Enable explicitly in `novus-panel` configuration when enforcing license tokens. |
+| **Self-removal** | `os.Remove(os.Executable())` on non-`--dev`, non-`--dry-run` success | Verify removal after completion; remove manually if `--dev` was used. |
 
-## 2. Защита веб-интерфейса
+## Host Secret Isolation
 
-### Токен-аутентификация
+The installer places all runtime secrets outside web roots and container mounts:
 
-1. При запуске генерируется случайный 32-байтный токен (`crypto/rand`)
-2. Токен передаётся в URL: `http://<ip>:8080/?token=<random>`
-3. После первого успешного запроса — HttpOnly cookie
-4. Постоянное сравнение: constant-time (`crypto/subtle.ConstantTimeCompare`)
-5. Попытки подбора не ограничены (веб-сервер слушает только localhost в production)
+| Path | Mode / Owner | Contents |
+| --- | --- | --- |
+| `/etc/novus/secrets/` | `0750 root:novus` | Secrets directory |
+| `/etc/novus/secrets/novus-panel.env` | `0640 root:novus` | Panel DSNs, JWT secret, PTY ticket secret, agent shared secret, panel UUID |
+| `/etc/novus/secrets/novus-id.env` | `0640 root:novus_id` | IdP DSN, issuer URL, signer path |
+| `/etc/novus/secrets/master.sealed` | `0640 root:novus` | Hardware-bound AES-256-GCM sealed 32-byte master key |
+| `/etc/novus/secrets/module_registry_public_keys.json` | `0640 root:novus` | Public key for verifying signed module releases (`sgc-novus-modules`) |
+| `/etc/novus/panel-go/node.kek` | `0600 novus:novus` | Node credential KEK (32-byte base64) |
+| `/etc/novus/id-go/active.pem` | `0600 novus_id:novus_id` | RSA-2048 OIDC signing key |
+| `/etc/novus/tls/ca.key`, `agent.key`, `panel-client.key` | `0600` | Internal ECDSA P-256 mTLS private keys |
+| `/etc/novus/agent.yaml` | `0600` | AES-256-GCM encrypted agent pairing state |
+| `/etc/novus/novus-agent.env` | `0600` | `NOVUS_AGENT_STATE_ENCRYPTION_KEY`, shared secret, resource profile |
+| `/root/.secrets/certbot/cloudflare.ini` | `0600` | Cloudflare DNS API token (only if Cloudflare SSL mode was chosen) |
+| `/etc/novus/ssl/<domain>.{crt,key}` | `0600` | Custom TLS certificate and key (only if Custom SSL mode was chosen) |
 
-### HTTPS
+Never mount `/etc/novus` into tenant Docker containers.
 
-- В production режиме веб-сервер автоматически редиректит на HTTPS
-- Используется self-signed сертификат (только для процесса установки)
+## Secret Backup Checklist
 
----
+Immediately after a successful install, copy the following off-host into encrypted backup storage (separate from database backups):
 
-## 3. Защита от инъекций
+- `novus-credentials.txt` (initial `NID-0000000` login details)
+- `/etc/novus/secrets/master.sealed` (and the raw master key if you use manual mode)
+- `/etc/novus/panel-go/node.kek`
+- `/etc/novus/id-go/active.pem`
+- `/etc/novus/tls/ca.crt` and `/etc/novus/tls/ca.key`
+- `/etc/novus/agent.yaml` and `NOVUS_AGENT_STATE_ENCRYPTION_KEY` from `/etc/novus/novus-agent.env`
+- `/etc/novus/manifest.json`
 
-### Shell Injection Prevention
+## Post-Install Hardening
 
-- **Домен:** валидация через `net.ParseIP` или regex `^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`
-- **Email:** валидация через `net/mail.ParseAddress`
-- **Пароли/секреты:** передача через tmpfile (JSON), не через аргументы командной строки
-- **URL:** парсинг через `url.Parse` с allowlist-хостов
-- **Shell quoting:** все переменные в shell-командах экранируются через `shellQuote()`
-
-### SQL Injection Prevention
-
-- Пароли БД экранируются через `escapeSQLLiteral()`
-- SQL-запросы передаются через `printf` во временный файл (не через here-doc)
-
-### Path Traversal Prevention
-
-- Все пути нормализуются через `filepath.Clean`
-- Проверка на абсолютные пути
-- Создание директорий с явными правами (0700/0750)
-
----
-
-## 4. Защита учётных данных
-
-### Admin Creation (tmpfile strategy)
-
-Учётные данные администратора **никогда** не передаются через аргументы командной строки:
-
-1. PHP-скрипт записывается во временный файл через `cat << 'NOVUSEOF'`
-2. Учётные данные (email + пароль) записываются в отдельный JSON-файл через `printf`
-3. PHP-скрипт читает учётные данные из JSON-файла
-4. Оба временных файла удаляются (`rm -f`, `@unlink`)
-
-Это предотвращает:
-- Утечку пароля через `/proc/<pid>/cmdline`
-- Утечку пароля через `ps aux`
-- Утечку пароля через history
-
-### Пароли БД
-
-- Передаются через `printf` в SQL-файл
-- SQL-файл удаляется сразу после выполнения
-- Пароли ротируются при повторной установке
-
----
-
-## 5. Права доступа
-
-| Путь | Права | Владелец |
-|------|-------|----------|
-| `/etc/novus/` | 0750 | root:root |
-| `/etc/novus/secrets/` | 0700 | root:root |
-| `/etc/novus/secrets/master.key` | 0600 | root:root |
-| `/etc/novus/secrets/*.env` | 0600 | root:root |
-| `/www/panel/` | 0750 | www-data:www-data |
-| `/www/panel/storage/` | 0775 | www-data:www-data |
-| `/var/log/novus-installer/` | 0700 | root:root |
-
----
-
-## 6. Аудит
-
-Все шаги установки логируются в JSON-формате:
-
-```json
-{
-  "ts": "2026-06-20T10:30:00Z",
-  "step": "mariadb_configuration",
-  "ok": true,
-  "duration_ms": 1234
-}
-```
-
-Лог-файл: `/var/log/novus-installer/audit.log`
-
----
-
-## 7. Самоуничтожение
-
-После успешной установки:
-1. Бинарник инсталлятора удаляет сам себя (`os.Remove(os.Args[0])`)
-2. Временные файлы в `/tmp/novus-*` удаляются
-3. Nginx site config инсталлятора удаляется
-4. В production режиме — без возможности восстановления
-
-В `--dev` режиме самоуничтожение отключено.
-
----
-
-## 8. Остаточные риски
-
-| Риск | Смягчение |
-|------|-----------|
-| Токен в URL при первом запросе | Одноразовый, немедленно заменяется на HttpOnly cookie |
-| Self-signed TLS | Приемлемо для одноразового процесса установки |
-| GitHub PAT в env | Не логируется, не сохраняется на диск |
-| Доступ к веб-интерфейсу по IP | В production — только localhost после установки |
+1. Confirm `novus-installer` removed itself and no process listens on `:8080`.
+2. Verify `ufw status` allows only `22/tcp`, `80/tcp`, `443/tcp`, and `9443/tcp` (restrict `9443/tcp` to trusted Panel IPs if you do not run remote nodes).
+3. Enroll a WebAuthn Passkey and TOTP 2FA on `NID-0000000`, save recovery codes offline, and consider creating a dedicated `system_admin` account.
+4. Confirm `https://id.<domain>/health` returns `404` externally through Nginx.
+5. Note that the initial `novus-agent` unit listens on `127.0.0.1:9443`, `127.0.0.1:8080`, and SFTP `:2022` — review firewall rules for `:2022` if unused.

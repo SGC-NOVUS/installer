@@ -182,7 +182,7 @@ func Run(ctx context.Context, options Options) (*Result, error) {
 		}
 
 		// Validate essential CLI tools (non-fatal warnings in dev mode).
-		for _, tool := range []string{"mysqldump", "ssh", "sudo", "jq", "openssl"} {
+		for _, tool := range []string{"ssh", "sudo", "jq", "openssl"} {
 			result.Warnings = append(result.Warnings, checkToolAvailable(tool)...)
 		}
 

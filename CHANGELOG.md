@@ -1,10 +1,22 @@
 # Changelog
 
-Все значимые изменения инсталлятора `novus-installer` документируются в этом файле.
-Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/);
-проект строго следует [SemVer 2.0.0](https://semver.org/lang/ru/) в линейке `0.x.y` (Раздел 8 AGENTS.md).
+All notable changes to `novus-installer` are documented in this file.
+Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
+this repository follows [SemVer 2.0.0](https://semver.org/) on the `0.x.y` pre-release line.
 
 ## [Unreleased]
+
+### Fixed
+- Include `id.<domain>` as a SAN in both Let's Encrypt HTTP and Cloudflare DNS `certbot` invocations so the generated `id.<domain>` Nginx TLS vhost receives a valid matching certificate.
+- Write the actual external PostgreSQL `host:port` to `manifest.json` `db_target` instead of hardcoding `"localhost"`.
+- Remove legacy `mysqldump` check from preflight tool warnings.
+- Update installer startup banner and dry-run admin seed log to reflect the real Go + PostgreSQL 18 + `NID-0000000` (`global_admin`) stack instead of legacy PHP/MariaDB/`system_admin`.
+- Keep the `Download TXT` (`novus-credentials.txt`) action available on the `success` completion screen.
+- Inject `Version`, `GitCommit`, and `BuildDate` via `-ldflags -X` in `.github/workflows/release.yml` and align release note disk/OS prerequisites with preflight checks (`10 GiB`, Ubuntu `22.04`–`26.10`, Debian `12`–`13`).
+
+### Changed
+- Rewrote `README.md` and `docs/` in English as the Single Source of Truth using neutral placeholder domains (`panel.domain.com`, `id.domain.com`), aligned with `v0.2.4-dev` code reality.
+- Archived legacy `docs/GROUND_TRUTH_IMPLEMENTATION_2026-09-28.md` under `docs/dev/archive/`.
 
 ## [0.2.4-dev] - 2026-12-30
 

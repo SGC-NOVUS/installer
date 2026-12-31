@@ -1,201 +1,121 @@
-# NOVUS Installer — Архитектура
-
-**Версия:** 0.1.0
-
+---
+id: installer-architecture
+title: Installer Architecture
+description: Internal design of novus-installer, covering startup lifecycle, pipeline orchestration, hybrid master.sealed encryption, ECDSA mTLS CA generation, and UUIDv7 agent pre-pairing.
+sidebar_position: 3
+cluster: novus-os
+category: installer-architecture
+order: 30
+status: active
+version: 0.2.4-dev
+last_updated: 2026-12-31
 ---
 
-## 1. Обзор
+# Installer Architecture
 
-NOVUS Installer — это самодостаточный Go-бинарник со встроенным веб-интерфейсом (SPA через `go:embed`), который автоматизирует полную установку NOVUS-OS на чистый VPS.
+`novus-installer` is a single static Go binary (`./cmd/installer`) with an embedded web frontend (`web/embed.go` → `web/dist/`). It coordinates host preparation, release deployment, database migration, secret sealing, internal PKI generation, local agent pre-pairing, and service activation, then terminates and removes itself.
 
----
-
-## 2. Диаграмма компонентов
+## High-Level Lifecycle
 
 ```mermaid
-graph TD
-    subgraph "Entry Point"
-        MAIN["cmd/installer/main.go"]
-    end
+sequenceDiagram
+  actor Admin
+  participant Bin as novus-installer
+  participant Web as Embedded HTTP/WS Server
+  participant Host as Target Linux Host
+  participant PG as PostgreSQL 18
+  participant Services as novus-id / novus-panel / novus-agent
 
-    subgraph "Web Layer (:8080)"
-        WS["web.Server"]
-        API["web.apiHandler\n(/api/setup)"]
-        STREAM["web.streamHandler\n(WebSocket)"]
-        EMBED["web.Embedded SPA\n(go:embed)"]
-    end
-
-    subgraph "Preflight"
-        PF["preflight.Run()"]
-        PF_CHECK["OS check\nRAM check\nPort check\nDisk check"]
-    end
-
-    subgraph "Orchestrator"
-        RUN["orchestrator.Runner"]
-        STEPS["15+ Install Steps"]
-        PTY["PTY Commands\n(creack/pty)"]
-        AUDIT["audit.go\n(JSON-lines)"]
-    end
-
-    subgraph "Rollback Engine"
-        RB["Rollback"]
-        SOFT["Soft rollback\n(remove configs)"]
-        HARD["Hard rollback\n(remove packages)"]
-    end
-
-    MAIN --> PF
-    PF --> PF_CHECK
-    PF --> WS
-    WS --> API
-    WS --> STREAM
-    WS --> EMBED
-    API --> RUN
-    RUN --> STEPS
-    RUN --> PTY
-    RUN --> AUDIT
-    STEPS --> RB
+  Admin->>Bin: sudo ./novus-installer --listen 127.0.0.1:8080
+  Bin->>Host: preflight.Run() (1s deadline)
+  Bin->>Bin: Generate 16-byte random token (32 hex)
+  Bin->>Web: ListenAndServe (plain HTTP, cookie auth)
+  Admin->>Web: GET /?token=... (sets HttpOnly cookie)
+  Admin->>Web: GET /api/stream (WebSocket PTY + status)
+  Admin->>Web: POST /api/setup (SetupRequest JSON)
+  Web->>Host: Execute 17 mandatory (+ up to 3 conditional) PTY steps
+  Host->>PG: Create roles/DBs + run migrate-postgres.sh
+  Host->>Host: Seal master.sealed + generate ECDSA P-256 mTLS CA/certs
+  Host->>Services: Start novus-id & novus-panel + retry /api/health (20x)
+  Host->>Services: Pre-pair agent.yaml + start novus-agent + seal panel_nodes
+  Host->>PG: Insert NID-0000000 (global_admin) + restart novus-panel
+  Host->>Host: Write /etc/novus/manifest.json + strip /tmp artifacts
+  Web-->>Admin: WS {"type":"finish","url":"https://panel.domain.com"}
+  Bin->>Bin: os.Remove(os.Executable()) (prod only)
+  Bin->>Web: Graceful shutdown after 3s delay
 ```
 
----
+## Source Package Layout
 
-## 3. Точка входа: `cmd/installer/main.go`
+| Package | Files | Responsibility |
+| --- | --- | --- |
+| `cmd/installer` | `main.go` | Flag parsing (`--dev`, `--dry-run`, `--listen`, `--version`), 1s preflight gate, token generation, public IP hint (`api.ipify.org`, `ifconfig.me`), HTTP server lifecycle, signal handling |
+| `internal/version` | `version.go` | Build metadata (`Version`, `GitCommit`, `BuildDate`) injected via `-ldflags -X` |
+| `internal/preflight` | `preflight.go` | Root UID check, `/etc/os-release`, `/proc/meminfo`, `statfs("/")`, tool warnings (`ssh`, `sudo`, `jq`, `openssl`), TCP bind probes (`80`, `443`) |
+| `internal/web` | `server.go`, `api.go`, `locales.go`, `stream.go` | Static SPA embedding, token-to-cookie authentication, RFC 7231 `Accept-Language` injection, strict JSON `POST /api/setup`, WebSocket broadcaster with last-frame replay, embedded `en`/`ru` locale catalogs |
+| `internal/orchestrator` | `runner.go`, `steps_system.go`, `bootstrap_go.go`, `master_key_seal.go`, `audit.go`, `validators.go` | Step pipeline definition, PTY execution (`bash -lc`, 15m per-step timeout), PostgreSQL admin bootstrap, `NOVUS_HYBRID_AUTO_UNSEAL_V1` sealing, ECDSA P-256 PKI generation, JSON-lines audit logger, rollback handlers |
+| `web` | `embed.go`, `dist/` | `go:embed dist/*` static UI (`index.html`, `app.js`, `installer.css`, logo assets) |
 
-```go
-func main() {
-    // Флаги
-    dev := flag.Bool("dev", false, "Dev mode (skip some checks)")
-    dryRun := flag.Bool("dry-run", false, "Dry run (no real changes)")
+## Startup & Token Gate
 
-    // Preflight
-    preflight.Run()
+1. `main.go` parses CLI flags and exits immediately if `--version` is set.
+2. `preflight.Run()` runs with `preflightDeadline = 1s`. Failure prints a fallback diagnostic banner (note: the message text mentions ports `80`/`443` even for other failure causes) and exits via `log.Fatalf`.
+3. A 16-byte cryptographically random token (`crypto/rand`, encoded as 32 hex characters) is generated per process start.
+4. `detectHostHint()` performs 2-second outbound HTTPS GET requests to `https://api.ipify.org` and `https://ifconfig.me/ip` to print a reachable public IP on cloud VMs when `--listen` starts with `:`. If outbound HTTPS is unavailable, it falls back to the first non-loopback IPv4 interface, then `127.0.0.1`.
+5. `internal/web` binds plain HTTP (`ReadHeaderTimeout: 5s`, `IdleTimeout: 30s`). Visiting `/` with `?token=<token>` sets the `novus_installer_token` cookie (`HttpOnly`, `SameSite=Strict`, `MaxAge=3600`, no `Secure` flag). The token remains reusable for the lifetime of the installer process.
 
-    // Web-сервер на :8080
-    server := web.NewServer()
-    server.ListenAndServe()
-}
-```
+## Master Key Sealing (`master_key_seal.go`)
 
-Режимы запуска:
-- **Production:** `sudo ./novus-installer` — полная установка
-- **Dev:** `sudo ./novus-installer --dev` — ослабленные проверки
-- **Dry-run:** `sudo ./novus-installer --dev --dry-run` — симуляция без изменений
+The installer seals the 32-byte control-plane master key (randomly generated or supplied by the operator) into `/etc/novus/secrets/master.sealed` (`0640 root:novus`) using the **`NOVUS_HYBRID_AUTO_UNSEAL_V1`** format:
 
----
+- **Algorithm:** AES-256-GCM.
+- **Hardware fingerprint:** `SHA-256(machine_id + primary_mac)`.
+- **Wrapping key:** `SHA-256(fingerprint)`.
+- **AAD:** `NOVUS_HYBRID_AUTO_UNSEAL_V1|<sha256_hex(fingerprint)>`.
+- **Systemd delivery:** Loaded into `novus-panel.service` via `LoadCredential=master.sealed:/etc/novus/secrets/master.sealed`.
+- An empty placeholder `/etc/novus/secrets/master.sealed.next` (`0600`) is also created for subsequent rotation flows.
 
-## 4. Preflight (`internal/preflight`)
+Because the sealing key derives from `/etc/machine-id` and the primary MAC address, cloning the disk or changing the primary NIC breaks automatic unsealing until re-sealed on the target host.
 
-Проверки перед запуском установки:
+## Internal mTLS PKI Generation
 
-| Проверка | Критерий |
-|----------|----------|
-| **ОС** | Ubuntu 22.04/24.04/26.04/26.10 или Debian 12/13 (через `/etc/os-release`) |
-| **RAM** | Минимум 2 GiB (через `/proc/meminfo`) |
-| **Disk** | Минимум 10 GB свободного места на `/` |
-| **Порты** | Только 80 и 443 проверяются текущим кодом |
-| **Root** | Effective UID должен быть 0; запуск через sudo допустим, если он даёт root |
-| **Arch** | Не проверяется текущим preflight |
+If `/etc/novus/tls/ca.crt` does not already exist, the installer generates a pure-Go **ECDSA P-256** internal CA and leaf certificates under `/etc/novus/tls/`:
 
----
+| Artifact | Lifetime | Subject / SAN | Purpose |
+| --- | --- | --- | --- |
+| `ca.crt` / `ca.key` (`0600`) | 10 years | CN `novus-internal-ca` | Root CA authenticating local Panel ↔ Agent gRPC |
+| `agent.crt` / `agent.key` | 3 years | CN `localhost`, SAN `DNS:localhost, IP:127.0.0.1` | `novus-agent` gRPC server identity |
+| `panel-client.crt` / `panel-client.key` | 3 years | CN `novus-panel` (`ExtKeyUsageClientAuth`) | `novus-panel` gRPC client certificate |
 
-## 5. Web Layer (`internal/web`)
+Additional host keys created if absent:
 
-### HTTP-сервер (`server.go`)
-- Порт: 8080
-- Статические файлы: встроенный SPA через `go:embed`
-- Все UI/API пути требуют tokenized session; CORS middleware не зарегистрирован
+- `/etc/novus/panel-go/node.kek` (`0600 novus:novus`) — 32-byte base64 key-encryption key for node credentials.
+- `/etc/novus/id-go/active.pem` (`0600 novus_id:novus_id`) — RSA-2048 PKCS#8 signing key for `novus-id` OIDC tokens (RS256).
 
-### API (`api.go`)
-- `POST /api/setup` — приём конфигурации установки
-- Валидация: email, домен, пароли, сертификаты
-- Запуск оркестратора в фоне
+## Local Agent Pre-Pairing (`panel_nodes` Sealing)
 
-### WebSocket Stream (`stream.go`)
-- `GET /api/stream` — live-stream установки
-- PTY-вывод в реальном времени
-- JSON-сообщения о статусе шагов
+Rather than requiring a manual pairing step after first boot, Step 14:
 
-### Аутентификация
-- Токен в URL: `http://<vps-ip>:8080/?token=<random>`
-- После первого запроса — `HttpOnly`, `SameSite=Strict` cookie; `Secure` атрибут текущим кодом не устанавливается
-- Токен генерируется при запуске из 16 случайных байтов и выводится как 32 hex-символа
+1. Generates an RFC 9562 **UUIDv7** `agentUUID` and a 32-byte `stateKey`.
+2. Writes an AES-256-GCM encrypted `/etc/novus/agent.yaml` (`0600`) matching `agent-core`'s `agentstate.Store` YAML envelope so `novus-agent` starts already paired with `NOVUS_PANEL_UUID`.
+3. Writes `/etc/novus/novus-agent.env` (`0600`) with `NOVUS_AGENT_GRPC_LISTEN=127.0.0.1:9443`, TLS paths, `NOVUS_AGENT_RESOURCE_PROFILE="standard"`, and `NOVUS_AGENT_VFS_POLICY_MODE="scoped_runtime"`.
+4. Upserts `NOVUS_LOCAL_AGENT_ID=<agentUUID>` into `/etc/novus/secrets/novus-panel.env`.
+5. Installs `novus-agent.service` and `novus-agent.service.d/20-resource-profile.conf`, then enables and starts `novus-agent`.
+6. Inserts the local row (`127.0.0.1:9443`, `connection_type='direct'`, `meta.is_local=true`, `meta.grpc_tls_server_name='localhost'`) into `panel_nodes`.
+7. Runs `novus-panel seal-node-grpc-secrets --apply` and `novus-panel seed-ref-options` (currently wrapped with `|| true`, so check `journalctl` if node secrets appear unsealed).
 
----
+## Initial Administrator Bootstrap (`bootstrap_go.go`)
 
-## 6. Orchestrator (`internal/orchestrator`)
+Step 15 hashes the operator's password with **bcrypt** (`DefaultCost`, max 72 bytes), applies Gmail dot/`+`/`googlemail` email canonicalization, and inserts directly into PostgreSQL `novus_id`:
 
-### Runner (`runner.go`)
+- `public_id = nid_id = 'NID-0000000'`
+- `language_pref = 'ru'`, `security_level = 'standard'`, `status = 'active'`
+- Role assignment: **`global_admin`** (not `system_admin`, avoiding the WebAuthn Passkey login gate)
+- Updates `nomenclature_counters` (`shared`, `identity.nid`) to `initial_nid_issued = true` and `current_value = GREATEST(current_value, 1)`
+- Restarts `novus-panel` (without a second `/api/health` loop afterward)
 
-Ядро установки. Содержит:
-- **15+ шагов установки** (`buildInstallSteps`)
-- **PTY-команды** — выполнение shell-команд с live-выводом
-- **Валидацию** — проверка входных данных
-- **Генерацию конфигурации** — `.env`, `master.key`, nginx config
+## Audit Logging & Self-Removal
 
-### Шаги установки
-
-1. Очистка кэша APT и удаление несовместимых репозиториев
-2. Системные зависимости
-3. Репозитории PHP 8.5 и MariaDB
-4. Установка стека (Nginx, MariaDB, PHP 8.5-FPM, Redis, Supervisor, InfluxDB, Fail2Ban, UFW)
-5. Настройка MariaDB (создание БД и пользователей)
-6. Установка и настройка сервисов (Redis, Supervisor, Fail2Ban, UFW)
-7. Установка novus-agent
-8. Конфигурация Nginx и SSL (Let's Encrypt / Cloudflare)
-9. Развёртывание кода панели (из приватного репо через GitHub PAT)
-10. Настройка Cron-заданий панели
-11. Генерация секретов и `.env`
-12. Инициализация БД (Bridge Layer)
-13. Инициализация схемы БД (System Bootstrap)
-14. Настройка администратора (Identity Bootstrap)
-15. Настройка локального узла (Agent Node Bootstrap)
-16. Интеграции (Telegram, Discord, Google, GitHub)
-17. Cloudflare KMS (опционально)
-18. Security Entrance (опционально)
-19. Восстановление из бекапа (опционально)
-20. Очистка и health check
-
-### Audit (`audit.go`)
-- JSON-lines лог всех шагов
-- Запись в `/var/log/novus-installer/audit.log`
-- Ротация при превышении 10 MiB
-
----
-
-## 7. Rollback Engine
-
-При возникновении ошибки на любом шаге:
-
-### Soft Rollback
-- Удаление созданных конфигурационных файлов
-- Удаление nginx site configs
-- Очистка временных файлов
-
-### Hard Rollback
-- `apt-get purge` установленных пакетов (PHP, Nginx, MariaDB)
-- Удаление директорий `/www/panel`, `/etc/novus`
-- Доступен только в `--dev` режиме
-
----
-
-## 8. Самоуничтожение
-
-После успешной установки бинарник инсталлятора удаляет сам себя:
-```go
-path, _ := os.Executable()
-os.Remove(path)
-```
-Отключается флагами `--dev` или `--dry-run`.
-
----
-
-## 9. Встроенный фронтенд (`web/`)
-
-- Vue 3 SPA, собирается Vite
-- Хранится в `web/dist/`
-- Встраивается в бинарник через `go:embed`
-- i18n: русский и английский
-- Live-stream установки через WebSocket + xterm.js
-
-## 10. Source-checked audit
-
-Текущая реализация, переменные окружения, preflight, асинхронный pipeline и best-effort rollback зафиксированы во внутреннем документе [GROUND_TRUTH_IMPLEMENTATION_2026-09-28.md](GROUND_TRUTH_IMPLEMENTATION_2026-09-28.md). Он не заменяет публичное руководство и не предназначен для публикации без security review.
+- **Audit log:** Opens `/etc/novus/installer-audit.log` (`0600`, JSON lines, no log rotation). Falls back to `os.Stderr` if the file cannot be opened.
+- **Self-removal (`maybeSelfDestruct()`):** Executes `os.Remove(os.Executable())` after emitting the `finish` WebSocket frame **only** when `!devMode && !dryRun` and all steps succeeded.
+- **Shutdown:** `OnComplete` sleeps `3s` after completion and cancels the root context, triggering graceful HTTP shutdown with a `5s` timeout. On installation failure, the server remains running until `SIGINT` or `SIGTERM` so the operator can inspect the terminal output.

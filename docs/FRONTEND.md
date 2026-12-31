@@ -1,157 +1,62 @@
-# NOVUS Installer — Встроенный фронтенд
-
-**Версия:** 0.1.0
-
+---
+id: installer-frontend
+title: Embedded Web UI
+description: Architecture of the embedded Vue 3 wizard in web/dist, runtime CDN dependencies, locale handling, password policy differences, and UI caveats.
+sidebar_position: 7
+cluster: novus-os
+category: installer-reference
+order: 70
+status: active
+version: 0.2.4-dev
+last_updated: 2026-12-31
 ---
 
-## 1. Обзор
+# Embedded Web UI
 
-Инсталлятор включает встроенный одностраничный интерфейс (SPA) на Vue 3, который предоставляет пользователю пошаговый визард установки с live-стримингом вывода терминала.
+`novus-installer` embeds its frontend directly into the Go binary via `web/embed.go` (`//go:embed dist/*`). There is **no `package.json`, no Vite build step, and no `web/src/` directory** in this repository.
 
----
+## File Layout
 
-## 2. Технологический стек
+| Path | Purpose |
+| --- | --- |
+| `web/embed.go` | Embeds `web/dist/` into the Go binary |
+| `web/dist/index.html` | Main HTML shell and Vue template (lines 4123–4969 are a disabled `type="text/plain" data-disabled="legacy-installer-script"` block; line 4970 loads `/app.js`) |
+| `web/dist/app.js` | Active Vue 3 application logic (`wizardKeys`, validation, WebSocket client, `downloadCredentials()`) |
+| `web/dist/installer.css` | Compiled stylesheet (generated with `tailwind.config.cjs` / `tailwind.input.css`) |
+| `web/dist/assets/novus-logo-320.{png,webp}` | Installer brand assets |
+| `internal/web/locales/{en,ru}.json` | **Authoritative** embedded locale files (365 leaf keys each) served via `GET /api/locales/{lang}` |
+| `web/dist/api/locales/{en,ru}` | Stale static snapshot (348 keys each; not authoritative) |
 
-- **Vue 3** — реактивный UI
-- **Vite** — сборка
-- **Tailwind CSS 4.3** — стилизация
-- **xterm.js** — эмуляция терминала (live-вывод)
-- **vue-i18n** — локализация (русский, английский)
-- **WebSocket** — live-stream установки
+> **Repo hygiene note:** `web/dist/` is listed in `.gitignore` yet currently tracked in git so Go builds work without an external frontend build pipeline.
 
----
+## Runtime CDN Dependencies
 
-## 3. Структура
+The browser loads these libraries from public CDNs at runtime:
 
-```
-web/
-├── embed.go                  # go:embed директивы
-├── tailwind.config.cjs       # Tailwind конфигурация
-├── tailwind.input.css        # Входной CSS
-└── dist/                     # Скомпилированный SPA (встраивается в бинарник)
-    ├── index.html
-    ├── assets/
-    │   ├── app.js
-    │   └── installer.css
-    └── ...
-```
+- `https://cdn.jsdelivr.net` — `vue@3`, `vue-i18n@9`, `@xterm/xterm@5.5.0`, `@xterm/addon-fit@0.10.0`
+- `https://fonts.googleapis.com` / `https://fonts.gstatic.com` — UI typography
 
----
+If the operator's browser has no outbound internet access (air-gapped environment), the wizard UI will fail to initialize.
 
-## 4. Сборка
+## Wizard Modes & Steps
 
-```bash
-cd web
-npm ci
-npm run build
-# Результат → dist/
-```
+- `wizardKeys`: `['welcome', 'mode', 'domain', 'admin', 'database', 'security', 'integrations']` (7 steps)
+- `installing`: full-screen `xterm` PTY terminal + floating green banner with **`Download TXT`** (`downloadCredentials()` → `novus-credentials.txt`)
+- `success`: completion card showing panel URL, **Open Panel** link, **`Download TXT`** button (`v0.2.4-dev+` fix so credentials remain downloadable after transition from `installing`), and Restart button
 
-Файлы в `dist/` автоматически встраиваются в Go-бинарник через `//go:embed dist/*` в `embed.go`.
+## Localization Negotiation
 
----
+When serving `/` or `/index.html`, `internal/web/server.go` resolves the initial locale in priority order:
 
-## 5. Шаги визарда
+1. Query parameter `?lang=en|ru`
+2. Cookie `novus_installer_lang`
+3. RFC 7231 `Accept-Language` header
 
-1. **Вход по токену** — валидация токена из URL
-2. **Домен** — ввод домена панели
-3. **Администратор** — email + пароль
-4. **База данных** — root-пароль MariaDB + пароль пользователя панели
-5. **Master Key** — автоматическая генерация или ввод своего ключа
-6. **Безопасность** — Security Entrance (опционально)
-7. **Интеграции** — Telegram, Discord (опционально)
-8. **Cloudflare KMS** — (опционально)
-9. **Восстановление** — импорт бекапа (опционально)
-10. **Установка** — live-stream выполнения всех шагов
-11. **Финал** — health check, ссылка на панель
+The server writes `lang="..."` and `translate="no"` (`notranslate` class) on `<html>`, plus `Content-Language` and `Vary: Accept-Language`. In the browser, the active locale is stored in `localStorage['novus_installer_locale']` and mirrored to `novus_installer_lang`.
 
----
+## Known UI Discrepancies
 
-## 6. WebSocket-интеграция
-
-Фронтенд подключается к WebSocket серверу инсталлятора для получения live-вывода:
-
-```javascript
-const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-const ws = new WebSocket(`${protocol}//${location.host}/ws/stream`);
-
-ws.onmessage = (event) => {
-  const msg = JSON.parse(event.data);
-  switch (msg.type) {
-    case 'step_status':
-      updateStepStatus(msg.step, msg.status);
-      break;
-    case 'pty_output':
-      terminal.write(msg.data);
-      break;
-    case 'progress':
-      updateProgress(msg.percent, msg.message);
-      break;
-    case 'error':
-      showError(msg.code, msg.message);
-      break;
-    case 'complete':
-      showCompletion(msg.manifest);
-      break;
-  }
-};
-```
-
----
-
-## 7. i18n
-
-Поддерживаемые языки:
-- Русский (основной)
-- Английский
-
-Файлы локализации: `web/src/locales/{ru,en}.json`
-
-Ключи:
-```json
-{
-  "wizard": {
-    "step": "Шаг {current} из {total}",
-    "domain": "Домен панели",
-    "admin": "Администратор",
-    "database": "База данных",
-    "install": "Установка",
-    "complete": "Установка завершена"
-  }
-}
-```
-
----
-
-## 8. Терминал (xterm.js)
-
-Встроенный терминал отображает вывод всех shell-команд в реальном времени:
-
-```javascript
-import { Terminal } from 'xterm';
-import { FitAddon } from '@xterm/addon-fit';
-
-const term = new Terminal({
-  theme: {
-    background: '#1a1b26',
-    foreground: '#a9b1d6',
-  },
-  fontSize: 13,
-  fontFamily: 'JetBrains Mono, monospace',
-});
-
-const fitAddon = new FitAddon();
-term.loadAddon(fitAddon);
-term.open(document.getElementById('terminal'));
-fitAddon.fit();
-```
-
----
-
-## 9. Темы
-
-Фронтенд поддерживает светлую и тёмную темы через Tailwind CSS:
-
-- `dark:` префиксы для тёмной темы
-- Авто-определение через `prefers-color-scheme`
-- Ручное переключение через кнопку в header
+- **Password rules:** `app.js` enforces all 5 checks (length `>= 12`, uppercase, lowercase, digit, special character), while backend `validators.go` accepts length `>= 12` with 3 of 4 character classes.
+- **Legacy fallback strings:** `inlineFallbackMessages` inside `app.js` and the disabled script inside `index.html` still contain a few legacy references to MariaDB (runtime locales served from `internal/web/locales/` are accurate).
+- **Client-side secret redaction:** regex masking in `app.js` runs only on malformed non-JSON *text* frames, never on binary PTY `ArrayBuffer` frames.
+- **Selectable unimplemented options:** the UI still renders selectors for Restore, Security Entrance, 11 Integrations, Cloudflare KMS, and TPM2 even though step 16 fails with `legacy_php_bootstrap_removed` and TPM2 is a no-op.

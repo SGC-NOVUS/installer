@@ -1,52 +1,56 @@
-# NOVUS Installer — Документация
-
-**Версия:** 0.1.0  
-**Язык:** Go 1.24  
-**Назначение:** Автоматический установщик NOVUS-OS на чистый VPS с веб-интерфейсом и пошаговым визардом.
-
+---
+id: installer-docs-index
+title: NOVUS Installer Documentation
+description: Complete index of user, operator, reference, security, and developer documentation for novus-installer.
+sidebar_position: 1
+cluster: novus-os
+category: installer-general
+order: 10
+status: active
+version: 0.2.4-dev
+last_updated: 2026-12-31
 ---
 
-## Навигация
+# NOVUS Installer Documentation
 
-| Документ | Описание |
-|----------|----------|
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Архитектура: preflight → web → orchestrator → rollback |
-| [INSTALL_STEPS.md](INSTALL_STEPS.md) | Детальное описание всех 15+ шагов установки |
-| [API.md](API.md) | Web API инсталлятора: `/api/setup`, WebSocket stream |
-| [SECURITY.md](SECURITY.md) | Токен-аутентификация, HTTPS, самоуничтожение, audit trail |
-| [ROLLBACK.md](ROLLBACK.md) | Стратегия отката: soft/hard уровни |
-| [FRONTEND.md](FRONTEND.md) | Встроенный SPA: сборка, i18n, WebSocket-стриминг |
-| [DEVELOPMENT.md](DEVELOPMENT.md) | Локальная разработка: dry-run, --dev флаг |
-| [GROUND_TRUTH_IMPLEMENTATION_2026-09-28.md](GROUND_TRUTH_IMPLEMENTATION_2026-09-28.md) | Внутренний source-checked реестр конфигурации, preflight, pipeline и rollback |
+Welcome to the documentation for **`novus-installer` (`v0.2.4-dev`)**, the single-binary Go bootstrapper for deploying **NOVUS-OS** (`novus-panel`, `novus-id`, `novus-agent`, PostgreSQL 18, Nginx, internal mTLS CA, and `master.sealed`).
 
----
+> **Scope note:** All examples in these guides use neutral placeholder domains (`panel.domain.com`, `id.domain.com`, `db.domain.com`, `admin@domain.com`). Replace them with your real DNS names and addresses.
 
-## Быстрый старт
+## Start by Role
 
-```bash
-# Сборка
-cd novus-installer
-go build -o novus-installer ./cmd/installer
+| Role | Recommended Reading Path |
+| --- | --- |
+| **First-time user / administrator** | [Getting Started](GETTING_STARTED.md) → [Security](SECURITY.md) → [Troubleshooting](TROUBLESHOOTING.md) |
+| **Systems administrator / SRE** | [Architecture](ARCHITECTURE.md) → [Installation Steps](INSTALL_STEPS.md) → [Operations](OPERATIONS.md) → [Reference](REFERENCE.md) → [Rollback](ROLLBACK.md) |
+| **Security reviewer** | [Security](SECURITY.md) → [Architecture](ARCHITECTURE.md) → [Reference](REFERENCE.md) |
+| **Developer / contributor** | [Development](DEVELOPMENT.md) → [HTTP & WebSocket API](API.md) → [Embedded Web UI](FRONTEND.md) |
 
-# Dry-run (без реальных изменений)
-sudo ./novus-installer --dev --dry-run
+## Complete Documentation Index
 
-# Production-установка
-sudo ./novus-installer
-# → http://<vps-ip>:8080/?token=<32-символьный-токен>
-```
+### User & Setup Guides
 
-## Системные требования
+- **[Getting Started](GETTING_STARTED.md)** — Prerequisites, DNS layout, binary verification, safe SSH-tunneled launch, complete walkthrough of all 7 wizard steps, credential export, and first login as `NID-0000000` (`global_admin`).
+- **[Troubleshooting](TROUBLESHOOTING.md)** — Symptom-based playbooks covering preflight errors, APT/PGDG/PostgreSQL 19 conflicts, Certbot failures, `/api/health` retries, mTLS pairing, `legacy_php_bootstrap_removed`, audit logs, and `journalctl`.
 
-| Параметр | Минимум |
-|----------|---------|
-| **ОС** | Strict preflight: Ubuntu 22.04/24.04/26.04/26.10 или Debian 12/13 |
-| **RAM** | 2 GiB |
-| **Disk** | 10 GiB свободного места на `/` |
-| **CPU** | Не проверяется текущим preflight |
-| **Доступ** | Effective UID 0; `sudo` должен запускать бинарник от root |
-| **Порты** | Strict preflight проверяет только 80 и 443; 8080/9443 не проверяются до запуска |
+### Architecture & Operations
 
-## Лицензия
+- **[Architecture](ARCHITECTURE.md)** — Process lifecycle, 17 mandatory + 3 conditional pipeline steps, `NOVUS_HYBRID_AUTO_UNSEAL_V1` (`master.sealed`), pure-Go ECDSA P-256 mTLS CA, RFC 9562 UUIDv7 local agent pre-pairing, and self-removal.
+- **[Installation Steps](INSTALL_STEPS.md)** — Detailed map of every step executed by `internal/orchestrator/runner.go`, including exact commands, files created, ownership/permissions, systemd units, and firewall rules.
+- **[Operations](OPERATIONS.md)** — External PostgreSQL setup, custom TLS certificates, IP-only host downgrade behavior, air-gapped limitations, missing headless/uninstall/upgrade modes, and host migration risks for `master.sealed`.
+- **[Rollback & Manual Cleanup](ROLLBACK.md)** — Exact behavior of `softCleanup`, no-op `hardCleanup`, files/databases left intact on failure, and step-by-step manual cleanup and reinstall instructions.
 
-Проприетарная. Все права защищены © SGC-NOVUS.
+### Reference & Contracts
+
+- **[Reference](REFERENCE.md)** — CLI flags, runtime environment variables (active and dead/unused), `NOVUS_AGENT_RESOURCE_PROFILE` systemd drop-in table, port/UFW matrix, filesystem map, system users, and systemd units.
+- **[HTTP & WebSocket API](API.md)** — Routes registered in `internal/web/server.go`, authentication cookie rules, strict JSON `POST /api/setup` request schema, WebSocket `/api/stream` frame formats, and the 11 integration provider definitions.
+- **[Embedded Web UI](FRONTEND.md)** — Structure of `web/dist/`, runtime CDN dependencies, locale negotiation (`en`/`ru`), password policy difference between UI and backend, and known UI caveats.
+- **[Security](SECURITY.md)** — Transparent security baseline covering plain HTTP bootstrap transport, token/cookie attributes, download integrity status, PTY stream redaction gap, secret backup checklist, and post-install hardening.
+
+### Contributor Documentation
+
+- **[Development](DEVELOPMENT.md)** — Go module layout, dependencies, running the 91 unit tests, CI/CD workflows (`.github/workflows/ci.yml` and `release.yml`), and versioning rules.
+
+## Documentation Language & Source of Truth
+
+This directory is authored in **English** as the Single Source of Truth. Downstream translations (`ru`, `uk`) are generated and published through `projects-docs` (`POST /api/docs`). Historical pre-Go snapshots are archived under `docs/dev/archive/` and excluded from public export.

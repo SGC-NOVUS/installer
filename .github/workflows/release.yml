@@ -71,10 +71,13 @@ jobs:
           mkdir -p dist
           VERSION="${{ steps.meta.outputs.release_tag }}"
           VERSION="${VERSION#v}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          GIT_COMMIT="$(git rev-parse --short HEAD)"
+          LDFLAGS="-s -w -X github.com/sgc-novus/novus-installer/internal/version.Version=${VERSION} -X github.com/sgc-novus/novus-installer/internal/version.GitCommit=${GIT_COMMIT} -X github.com/sgc-novus/novus-installer/internal/version.BuildDate=${BUILD_DATE}"
           for arch in amd64 arm64; do
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
               go build -trimpath \
-              -ldflags="-s -w" \
+              -ldflags="${LDFLAGS}" \
               -o "dist/novus-installer-linux-${arch}" ./cmd/installer
           done
           echo "Built binaries:"
@@ -105,9 +108,9 @@ jobs:
             Автоматический установщик NOVUS-OS на чистый VPS.
 
             ### Системные требования
-            - Ubuntu 22.04/24.04 или Debian 12
-            - Минимум 2 GiB RAM, 20 GB SSD
-            - Root-доступ
+            - Ubuntu 22.04 / 24.04 / 26.04 / 26.10 или Debian 12 / 13
+            - Минимум 2 GiB RAM, 10 GiB свободного места на `/`
+            - Root-доступ и DNS A-записи для `<domain>` и `id.<domain>`
 
             ### Быстрый старт
             ```bash

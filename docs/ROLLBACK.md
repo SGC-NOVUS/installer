@@ -1,109 +1,99 @@
-# NOVUS Installer — Стратегия отката
-
-**Версия:** 0.1.0
-
+---
+id: installer-rollback
+title: Rollback & Manual Cleanup
+description: Exact rollback behavior on installation failure (softCleanup vs no-op hardCleanup), what remains on the host, and complete manual uninstall/reinstall instructions.
+sidebar_position: 9
+cluster: novus-os
+category: installer-operations
+order: 90
+status: active
+version: 0.2.4-dev
+last_updated: 2026-12-31
 ---
 
-## 1. Обзор
+# Rollback & Manual Cleanup
 
-Инсталлятор поддерживает два уровня отката при возникновении ошибок на любом шаге установки. Это позволяет избежать частичного состояния системы (partial state).
+`novus-installer` uses a **non-destructive rollback policy** designed to protect co-hosted websites, databases, and TLS certificates. It has **no** built-in `--uninstall`, `--upgrade`, or `--repair` CLI subcommands.
 
----
+## Automatic Rollback Behavior on Failure
 
-## 2. Уровни отката
+When a step fails or the installer context is cancelled:
 
-### Soft Rollback (по умолчанию)
+1. **Per-step rollback hooks run only if at least one completed step registered a `Rollback` handler.** In `v0.2.4-dev`, only **two** steps define rollback hooks:
+   - Step 8 (**Nginx reverse proxy & SSL**): removes the generated Nginx site config.
+   - Step 18 (**Canonical Bootstrap Manifest**): removes `/etc/novus/manifest.json`.
+   *(If failure occurs before Step 8 completes, step rollback hooks do not trigger, though `softCleanup()` runs when triggered from a failed rollback path.)*
+2. **`softCleanup()` removes specific Go deployment artifacts:**
+   - Stops `novus-panel`, `novus-id`, and `novus-agent`.
+   - Removes `/usr/local/bin/{novus-panel,novus-id,novus-agent}`, their systemd unit files, generated `.env` files, `/etc/novus/agent.yaml`, `/etc/novus/manifest.json`, and the generated Nginx site symlink/file.
+3. **`hardCleanup()` (`--dev` mode) is intentionally a no-op:** it preserves system packages (`nginx`, `postgresql`, `certbot`, `fail2ban`) so rollback cannot break co-hosted workloads.
+4. **Databases are never dropped automatically.**
 
-Откатывает только созданные конфигурационные файлы и артефакты:
+## Artifacts Preserved by Automatic Rollback
 
-| Действие | Что удаляется |
-|----------|--------------|
-| Nginx config | `/etc/nginx/sites-available/novus-installer.conf` |
-| Nginx symlink | `/etc/nginx/sites-enabled/novus-installer.conf` |
-| SSL-сертификаты | `/etc/novus/ssl/` (созданные инсталлятором) |
-| Временные файлы | `/tmp/novus-*` |
-| Манифест | `/etc/novus/manifest.json` |
-| PHP-FPM override | `/etc/systemd/system/php8.5-fpm.service.d/override.conf` |
+The following are **not** deleted by automatic rollback and must be cleaned manually if you want a clean slate:
 
-**Не удаляет:**
-- Установленные пакеты (nginx, mariadb, php, etc.)
-- Директорию `/www/panel/` (может содержать пользовательские данные)
-- Базы данных
-- Системные сервисы
+- `/etc/novus/tls/` (ECDSA P-256 internal mTLS CA and leaf certificates)
+- `/etc/systemd/system/novus-agent.service.d/20-resource-profile.conf`
+- `/etc/novus/installer-audit.log`
+- `/root/.secrets/certbot/cloudflare.ini` and `/etc/letsencrypt/live/<domain>/`
+- `/etc/novus/ssl/<domain>.{crt,key}`
+- `/opt/novus-deploy/` and `/var/lib/novus-panel/` and `/var/lib/novus/volumes/`
+- PostgreSQL cluster, databases (`novus_os`, `novus_id`, `novus_sd`), and roles (`novus_panel`, `novus_id`, `novus`)
+- Linux system users `novus` and `novus_id`
+- System packages installed via APT (`nginx`, `postgresql`, `fail2ban`, `ufw`, `certbot`, etc.)
 
-### Hard Rollback (только `--dev`)
+## Complete Manual Cleanup / Uninstall Procedure
 
-Полный откат системы к состоянию до установки:
-
-| Действие | Команда |
-|----------|---------|
-| Удаление пакетов | `apt-get purge -y nginx mariadb-server php8.5-* redis-server supervisor influxdb2 fail2ban` |
-| Удаление директорий | `rm -rf /www/panel /etc/novus /var/log/novus-installer` |
-| Удаление репозиториев | `rm -f /etc/apt/sources.list.d/php*.list /etc/apt/sources.list.d/mariadb*.list /etc/apt/sources.list.d/influxdb.list` |
-| Очистка APT | `apt-get autoremove -y && apt-get clean` |
-
-> [!CAUTION]
-> Hard rollback удаляет **все** следы установки, включая базы данных. Используйте только в тестовых окружениях.
-
----
-
-## 3. Автоматический откат
-
-При возникновении ошибки на шаге N:
-
-1. Оркестратор останавливает выполнение
-2. Вызывает `Rollback()` для каждого выполненного шага (в обратном порядке)
-3. Логирует ошибку в audit-лог
-4. Возвращает ошибку через WebSocket клиенту
-
-Шаги, помеченные `Rollback: nil`, не имеют автоматического отката (например, установка системных пакетов).
-
----
-
-## 4. Ручной откат
-
-Если автоматический откат не сработал или установка была прервана (SIGINT, потеря соединения):
+> **Warning:** This procedure permanently deletes NOVUS-OS databases, keys, and local panel data. Back up `/etc/novus/` and PostgreSQL databases first if you need to recover anything.
 
 ```bash
-# Soft rollback вручную
-rm -f /etc/nginx/sites-enabled/novus-installer.conf
-rm -f /etc/nginx/sites-available/novus-installer.conf
-rm -rf /tmp/novus-*
-rm -f /etc/novus/manifest.json
-systemctl reload nginx
+# 1. Stop and disable services
+systemctl disable --now novus-panel novus-id novus-agent 2>/dev/null || true
 
-# Hard rollback вручную (ТОЛЬКО тестовые окружения!)
-systemctl stop nginx mariadb php8.5-fpm redis-server supervisor influxdb fail2ban novus-agent
-apt-get purge -y nginx mariadb-server 'php8.5-*' redis-server supervisor influxdb2 fail2ban
-rm -rf /www/panel /etc/novus /var/log/novus-installer
-apt-get autoremove -y
+# 2. Remove systemd units and drop-ins
+rm -f /etc/systemd/system/novus-panel.service \
+      /etc/systemd/system/novus-id.service \
+      /etc/systemd/system/novus-agent.service
+rm -rf /etc/systemd/system/novus-agent.service.d
+systemctl daemon-reload
+
+# 3. Remove binaries and deployment bundle
+rm -f /usr/local/bin/novus-panel /usr/local/bin/novus-id /usr/local/bin/novus-agent
+rm -rf /opt/novus-deploy
+
+# 4. Remove Nginx site configuration and reload
+rm -f /etc/nginx/sites-enabled/novus-installer.conf /etc/nginx/sites-available/novus-installer.conf
+nginx -t && systemctl reload nginx || true
+
+# 5. Remove NOVUS configuration, secrets, and TLS material
+rm -rf /etc/novus /var/lib/novus-panel
+
+# 6. Drop databases and roles (LOCAL PostgreSQL ONLY — verify names first!)
+sudo -u postgres psql <<'SQL'
+DROP DATABASE IF EXISTS novus_os;
+DROP DATABASE IF EXISTS novus_id;
+DROP DATABASE IF EXISTS novus_sd;
+DROP ROLE IF EXISTS novus_panel;
+DROP ROLE IF EXISTS novus_id;
+DROP ROLE IF EXISTS novus;
+SQL
+
+# 7. Optional: remove system users (only if no files remain owned by them)
+userdel novus 2>/dev/null || true
+userdel novus_id 2>/dev/null || true
+
+# 8. Clean temporary download files
+rm -f /tmp/novus-agent /tmp/novus-panel-go.tar.gz /tmp/novus_pg_setup.sql
+rm -rf /tmp/novus_panel_extract
 ```
 
----
+Only remove `/var/lib/novus/volumes/` and `/www/sites/` if you intend to delete all managed containers, game servers, websites, and persistent volumes.
 
-## 5. Обработка частичных сбоев
+## Reinstalling Over a Partial Failure
 
-### Сбой на шаге 1-3 (подготовка)
-- Безопасный откат: удаление репозиториев
-- Система не изменена
+If a previous run failed partway through:
 
-### Сбой на шаге 4 (установка пакетов)
-- Пакеты установлены, но не настроены
-- Soft rollback: сброс конфигурации
-- Рекомендуется ручная проверка `dpkg -l`
-
-### Сбой на шаге 5 (MariaDB)
-- Базы данных созданы частично
-- Soft rollback: `DROP DATABASE IF EXISTS` для `novus_os`, `novus_id`, `novus_sd`
-
-### Сбой на шаге 7 (агент)
-- Бинарник агента установлен, но не сопряжён
-- Безопасно для повторной установки
-
-### Сбой на шаге 9 (панель)
-- Файлы панели распакованы частично
-- Soft rollback: удаление `/www/panel`
-
-### Сбой на шаге 10+ (конфигурация)
-- Система в mixed state
-- Рекомендуется Hard Rollback или ручная очистка
+1. Inspect `/etc/novus/installer-audit.log` and fix the root cause (e.g., DNS record, external DB firewall, step 16 selection).
+2. Run the manual cleanup steps above if you want fresh keys/CA/databases; otherwise reuse existing keys carefully (note: `/etc/novus/tls/ca.crt`, `node.kek`, and `active.pem` are skipped if already present).
+3. Launch `novus-installer --dev --listen 127.0.0.1:8080` if Nginx is already bound on ports `80`/`443`.

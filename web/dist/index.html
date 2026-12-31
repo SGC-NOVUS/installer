@@ -4113,6 +4113,7 @@
               <div class="surface-card success-url">{{ successUrl || 'https://panel.example.com' }}</div>
               <div class="success-actions">
                 <a :href="successUrl || '#'" class="nav-button nav-button--primary">{{ t('success.openPanel') }}</a>
+                <button type="button" class="nav-button nav-button--secondary" @click="downloadCredentials">{{ t('install.downloadTxt') }}</button>
                 <button type="button" class="nav-button nav-button--secondary" @click="restartInstaller">{{ t('common.restart') }}</button>
               </div>
             </div>

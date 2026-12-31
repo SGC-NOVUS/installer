@@ -1,193 +1,74 @@
-# NOVUS Installer — Web API
-
-**Версия:** 0.1.0
-
+---
+id: installer-api
+title: Installer HTTP & WebSocket API
+description: Exact contract for the temporary web server endpoints exposed by novus-installer, including cookie authentication, SetupRequest fields, WebSocket frames, and integration provider keys.
+sidebar_position: 6
+cluster: novus-os
+category: installer-reference
+order: 60
+status: active
+version: 0.2.4-dev
+last_updated: 2026-12-31
 ---
 
-## 1. Обзор
+# Installer HTTP & WebSocket API
 
-Веб-интерфейс инсталлятора предоставляет HTTP API и WebSocket для управления процессом установки.
+The embedded server in `internal/web/` exposes a minimal, temporary setup protocol. It is **not** a persistent Panel API and does not configure CORS headers.
 
----
+## Authentication Model
 
-## 2. HTTP API
+| Route | Auth Required | Behavior |
+| --- | --- | --- |
+| `GET /favicon.ico` | None | Serves embedded PNG icon (`Cache-Control: public, max-age=3600`) |
+| `GET /logo.png` | None | Serves embedded PNG logo (`Cache-Control: public, max-age=3600`) |
+| `GET /` (and `/index.html`) | `?token=<token>` query param **or** `novus_installer_token` cookie | Validates the 32-hex process token; sets cookie `novus_installer_token=<token>; HttpOnly; SameSite=Strict; Max-Age=3600` (no `Secure` attribute). Injects negotiated locale (`?lang` > `novus_installer_lang` cookie > RFC 7231 `Accept-Language`) into `<html lang="...">`. |
+| `GET /api/locales/{lang}` | Cookie only | Serves embedded locale JSON (`en` or `ru`, normalizing tags like `en-US` → `en`). Sets `Content-Language`. |
+| `GET /api/stream` | Cookie only | Upgrades to WebSocket (`CheckOrigin`: allows empty `Origin` or same `Host`). Sends ping every `25s`, read deadline `60s`, outbound queue `256` frames, replays the last status message on connect. |
+| `POST /api/setup` | Cookie only | Decodes JSON with `DisallowUnknownFields()`, validates input, starts the asynchronous installation runner. |
 
-### Базовый URL
-```
-http://<vps-ip>:8080
-```
+Invalid or missing tokens return `401 Unauthorized`.
 
-### Аутентификация
+## `POST /api/setup`
 
-Все запросы требуют токен:
-- **Первый запрос:** `?token=<random>` в URL
-- **Последующие:** HttpOnly cookie `novus_installer_token`
+### Responses
 
----
+| HTTP Status | Payload | Condition |
+| --- | --- | --- |
+| `200 OK` | `{"status":"installing"}` | Runner started — **also returned if a run is already active (`ErrAlreadyRunning`)** |
+| `400 Bad Request` | `{"status":"invalid_request","error":"..."}` | Malformed JSON or unknown field (`DisallowUnknownFields()`) |
+| `422 Unprocessable Entity` | `{"status":"validation_failed","error":"..."}` | Request failed `SetupRequest.Validate()` |
+| `500 Internal Server Error` | `{"status":"error","error":"..."}` | Unexpected runner startup failure |
 
-### POST /api/setup
+### Key `SetupRequest` Fields
 
-Запуск процесса установки.
+| Group | Fields | Notes / Defaults |
+| --- | --- | --- |
+| **Mode** | `InstallMode` | `"fresh"` (supported) or `"restore"` (hits removed step 16) |
+| **Domain & TLS** | `Domain`, `SSLMode`, `AdminEmail`, `CloudflareAPIToken`, `CustomCertificate`, `CustomPrivateKey` | `SSLMode`: `letsencrypt`, `cloudflare`, `custom`, `none`. IP hosts downgrade to `none` unless `custom`. |
+| **Admin** | `AdminUsername`, `AdminEmail`, `AdminPassword` | Password validated backend-side (`>= 12` chars, 3/4 classes; UI enforces 5/5). Bootstrapped as `NID-0000000` with role `global_admin`. |
+| **Database** | `DBMode`, `DBHost`, `DBPort`, `DBUser`, `DBPassword`, `DBSSLMode`, `DBPanelPassword`, `DBNameOS`, `DBNameID`, `DBNameSD` | `DBMode`: `local` (default) or `external`. Default port `5432`; default DB names `novus_os`, `novus_id`, `novus_sd`. |
+| **Master Key** | `MasterKeyMode`, `MasterKey`, `MasterKeyBackend` | Backends: `tier1_hybrid_auto_unseal` (default, working), `tier2_cloudflare_zero_disk_kms` (fails at step 16), `tier3_tpm2_hardware_sealing` (no TPM logic). |
+| **Release auth** | `GitHubPAT` (or alias `github_pat`) | Sent as `Authorization: token ...` only if the panel release URL contains `api.github.com`. Note: `Validate()` checks `GitHubPAT` before `resolveGitHubPAT()` merges `github_pat`. |
+| **Integrations** | `Integrations` (map) & Security Entrance fields | **Avoid on `v0.2.4-dev`:** non-empty values trigger step 16 (`legacy_php_bootstrap_removed`). |
 
-**Request Body (JSON):**
+### Integration Provider Keys (UI Catalog)
+
+The wizard defines **11** provider slots (currently post-install only due to step 16):
+
+`cloudflare`, `steam`, `telegram`, `discord_notifications`, `discord`, `google`, `github`, `github_cli`, `gemini`, `smtp`, `novus_agent`.
+
+## `GET /api/stream` (WebSocket Protocol)
+
+Two frame types are emitted over `/api/stream`:
+
+1. **Text frames (JSON status messages):**
+
 ```json
-{
-  "domain": "panel.example.com",
-  "admin_email": "admin@example.com",
-  "admin_password": "securePassword123",
-  "db_root_password": "dbRootPass456",
-  "db_panel_password": "dbPanelPass789",
-  "ssl_mode": "letsencrypt",
-  "cloudflare_api_token": "cf_token_optional",
-  "security_entrance": {
-    "enabled": false,
-    "path": "secure",
-    "password": ""
-  },
-  "integrations": [
-    {
-      "key": "telegram",
-      "enabled": true,
-      "fields": {
-        "telegram_bot_token": "...",
-        "telegram_admin_chat_id": "..."
-      }
-    }
-  ],
-  "github_pat": "ghp_optional",
-  "restore": {
-    "source_type": "",
-    "backup_url": "",
-    "import_mode": "overwrite"
-  },
-  "cloudflare_kms": {
-    "enabled": false,
-    "api_token": ""
-  }
-}
+{"type":"step","text":"[4/18] Stack packages & system users"}
+{"type":"error","text":"step_failed: ..."}
+{"type":"finish","text":"Installation complete","url":"https://panel.domain.com"}
 ```
 
-**Валидация:**
-- `domain` — DNS-имя или IP-адрес
-- `admin_email` — валидный email
-- `admin_password` — не пустой
-- `db_root_password` — не пустой
-- `db_panel_password` — не пустой
-- `security_entrance.path` — 3-64 символа, не зарезервирован
-- `integrations[].key` — одно из: telegram, discord_notifications, google, github, github_cli
+2. **Binary frames:** raw PTY stdout/stderr bytes from `bash -lc`. There is **no server-side secret masking** on binary frames.
 
-**Response (200):**
-```json
-{
-  "ok": true,
-  "data": {
-    "session_id": "01901234-5678-7abc-def0-123456789abc",
-    "ws_url": "ws://<vps-ip>:8080/ws/stream"
-  }
-}
-```
-
-**Response (400):**
-```json
-{
-  "ok": false,
-  "error": {
-    "code": "setup_request_invalid",
-    "message": "domain_required"
-  }
-}
-```
-
----
-
-## 3. WebSocket Stream
-
-### Подключение
-```
-ws://<vps-ip>:8080/ws/stream
-```
-
-### Формат сообщений
-
-#### Статус шага
-```json
-{
-  "type": "step_status",
-  "step": 4,
-  "name": "Установка стека Nginx, MariaDB и PHP 8.5",
-  "status": "running"
-}
-```
-
-#### PTY-вывод
-```json
-{
-  "type": "pty_output",
-  "step": 4,
-  "data": "Reading package lists...\n"
-}
-```
-
-#### Прогресс
-```json
-{
-  "type": "progress",
-  "step": 4,
-  "percent": 45,
-  "message": "Installing php8.5-fpm..."
-}
-```
-
-#### Ошибка
-```json
-{
-  "type": "error",
-  "step": 4,
-  "code": "command_failed",
-  "message": "apt-get install failed with exit code 100"
-}
-```
-
-#### Завершение
-```json
-{
-  "type": "complete",
-  "success": true,
-  "manifest": {
-    "version": "0.1.0",
-    "installed_at": "2026-06-20T10:45:00Z",
-    "panel_url": "https://panel.example.com"
-  }
-}
-```
-
----
-
-## 4. Коды ошибок API
-
-| Код | Описание |
-|-----|----------|
-| `setup_request_invalid` | Невалидный запрос |
-| `domain_required` | Домен не указан |
-| `domain_invalid` | Домен содержит недопустимые символы |
-| `email_required` | Email не указан |
-| `email_invalid` | Невалидный формат email |
-| `password_required` | Пароль не указан |
-| `db_password_required` | Пароль БД не указан |
-| `ssl_cert_invalid` | Невалидный PEM-сертификат |
-| `ssl_key_invalid` | Невалидный PEM-ключ |
-| `integration_required_fields` | Не заполнены обязательные поля интеграции |
-| `security_entrance_path_reserved` | Зарезервированный путь |
-| `panel_release_url_missing` | Не указан URL архива панели |
-| `install_already_running` | Установка уже выполняется |
-
----
-
-## 5. CORS
-
-В production режиме:
-- `Access-Control-Allow-Origin: <vps-ip>`
-- Доступ только с localhost
-
-В dev режиме:
-- `Access-Control-Allow-Origin: *`
+Keep connections alive by responding to standard WebSocket ping frames (`25s` interval).

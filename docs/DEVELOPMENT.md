@@ -1,173 +1,60 @@
-# NOVUS Installer — Разработка
-
-**Версия:** 0.1.0
-
+---
+id: installer-development
+title: Installer Development & Releases
+description: Contributor guide covering Go module layout, dependencies, tests, CI/CD workflows, embedded UI assets, and release versioning for novus-installer.
+sidebar_position: 12
+cluster: novus-os
+category: installer-development
+order: 120
+status: active
+version: 0.2.4-dev
+last_updated: 2026-12-31
 ---
 
-## 1. Локальная разработка
+# Installer Development & Releases
 
-### Структура проекта
+This document is for engineers maintaining and releasing `novus-installer`.
 
-```
-novus-installer/
-├── cmd/installer/main.go     # Точка входа
-├── internal/
-│   ├── orchestrator/         # Ядро установки
-│   │   ├── runner.go         # Шаги и логика
-│   │   └── audit.go          # Аудит-логирование
-│   ├── preflight/            # Предварительные проверки
-│   │   └── preflight.go
-│   └── web/                  # HTTP + WebSocket
-│       ├── server.go
-│       ├── api.go
-│       ├── stream.go
-│       └── locales.go
-├── web/                      # Встроенный фронтенд
-│   ├── embed.go              # go:embed
-│   └── dist/                 # Скомпилированный SPA
-├── go.mod
-└── docs/                     # Документация
-```
+## Toolchain & Dependencies
 
-### Зависимости
+- **Module path:** `github.com/sgc-novus/novus-installer`
+- **Go directive (`go.mod`):** `go 1.26.0` (note: `.github/workflows/release.yml` compiles release binaries with Go `1.27.5`; `.github/workflows/ci.yml` uses `go-version-file: go.mod`).
+- **Direct dependencies:**
+  - `github.com/creack/pty v1.1.21` — PTY execution for installer steps
+  - `github.com/gorilla/websocket v1.5.3` — `/api/stream` WebSocket server
+- **Indirect / transitive import note:** `golang.org/x/crypto v0.62.0` is currently marked `// indirect` in `go.mod` even though `internal/orchestrator/bootstrap_go.go` imports `golang.org/x/crypto/bcrypt` directly (`go mod tidy` promotes it when refreshed).
+- **Frontend assets:** No Node/Vite build pipeline exists in this repo (`web/dist/` is embedded via `web/embed.go`). Authoritative locale files live in `internal/web/locales/{en,ru}.json`.
 
-```
-github.com/creack/pty v1.1.21
-github.com/gorilla/websocket v1.5.3
-```
+## Local Validation Commands
 
-Минимальный attack surface — только две внешние зависимости.
-
----
-
-## 2. Режимы запуска
-
-| Флаг | Описание |
-|------|----------|
-| `--dev` | Ослабленные проверки, отключено самоуничтожение |
-| `--dry-run` | Симуляция без реальных изменений (команды выводятся, но не выполняются) |
-
-### Dry-run
-```bash
-sudo ./novus-installer --dev --dry-run
-```
-
-В dry-run режиме:
-- PTY-команды логируются, но не выполняются
-- Preflight-проверки выполняются
-- Файлы не создаются
-- Аудит-лог пишется с `dry_run: true`
-
----
-
-## 3. Сборка
-
-### Бинарник инсталлятора
-```bash
-cd novus-installer
-go build -o novus-installer ./cmd/installer
-```
-
-### Встроенный фронтенд
-```bash
-cd web
-npm ci
-npm run build
-# Результат в web/dist/ — автоматически встраивается через go:embed
-```
-
-### Полная сборка
-```bash
-# Собрать фронтенд
-cd web && npm run build && cd ..
-
-# Собрать бинарник
-go build -o novus-installer ./cmd/installer
-
-# Проверить размер
-ls -lh novus-installer
-```
-
----
-
-## 4. Тестирование
-
-### Unit-тесты
-```bash
-go test ./... -count=1
-```
-
-### Тестирование preflight
-```bash
-go test ./internal/preflight/... -v
-```
-
-### Интеграционное тестирование (требуется VPS)
-```bash
-# 1. Собрать бинарник
-go build -o novus-installer ./cmd/installer
-
-# 2. Скопировать на тестовый VPS
-scp novus-installer root@test-vps:/root/
-
-# 3. Dry-run
-ssh root@test-vps './novus-installer --dev --dry-run'
-
-# 4. Полная установка
-ssh root@test-vps './novus-installer --dev'
-```
-
----
-
-## 5. Отладка
-
-### Логи
+Run before submitting any pull request:
 
 ```bash
-# Аудит-лог инсталлятора
-cat /var/log/novus-installer/audit.log | jq .
-
-# Лог systemd (если запущен как сервис)
-journalctl -u novus-installer -f
+gofmt -l .
+go vet ./...
+go test ./... -count=1 -v
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/novus-installer-amd64 ./cmd/installer
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/novus-installer-arm64 ./cmd/installer
 ```
 
-### WebSocket-отладка
+## Test Suite Overview
 
-Подключиться к WebSocket вручную:
-```javascript
-const ws = new WebSocket('ws://<vps-ip>:8080/ws/stream');
-ws.onmessage = (e) => console.log(JSON.parse(e.data));
-```
+The repository contains **91 tests across 11 `*_test.go` files**:
 
----
+- `internal/orchestrator/` (8 test files): `audit_rollback_test.go`, `bootstrap_go_test.go`, `commands_render_test.go`, `credential_validation_test.go`, `runner_helpers_test.go`, `runner_pure_test.go`, `security_validation_test.go`, `validate_test.go`.
+- `internal/preflight/` (1 test file): `preflight_test.go`.
+- `internal/web/` (2 test files): `locales_test.go`, `stream_test.go`.
 
-## 6. CI/CD
+## CI/CD Workflows
 
-Добавить GitHub Actions workflow (`.github/workflows/ci.yml`):
+| Workflow | Trigger | Actions |
+| --- | --- | --- |
+| `.github/workflows/ci.yml` | PRs & pushes | `gofmt -l .`, `go vet ./...`, `go test ./... -count=1 -v`, builds `linux/amd64` and `linux/arm64` |
+| `.github/workflows/release.yml` | Tags `v*` & `workflow_dispatch` | Cross-compiles `CGO_ENABLED=0` static binaries with `-ldflags` injecting `Version`, `GitCommit`, and `BuildDate`, generates `checksums.txt`, publishes GitHub Release to `SGC-NOVUS/installer` |
 
-```yaml
-name: CI
-on: [push, pull_request]
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: '1.24' }
-      - run: gofmt -w . && git diff --exit-code
-      - run: go vet ./...
-      - run: go test ./... -count=1
-      - run: go build -o novus-installer ./cmd/installer
-```
+## Versioning & Changelog Rules
 
----
-
-## 7. Код-стайл
-
-- `gofmt` для форматирования
-- `go vet` для статического анализа
-- Имена функций: camelCase
-- Имена констант: PascalCase
-- Обработка ошибок: явная, без `panic`
-- Комментарии к экспортируемым функциям: `// FunctionName does X.`
+- Keep `internal/version/version.go` and `CHANGELOG.md` synchronized under SemVer `0.x.y` (Keep a Changelog format).
+- Update affected `docs/*.md` in the same change set as code changes.
+- Author all documentation in English using neutral placeholder domains (`panel.domain.com`, `id.domain.com`, `admin@domain.com`).
+- Never add AI-authorship or AI-generation references to source, commits, changelogs, manifests, release notes, or docs.
